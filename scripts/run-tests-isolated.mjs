@@ -7,7 +7,7 @@
  * Node imports any ssh-tool module. This prevents SchedulerService startup
  * cleanup from touching a developer's real task/output/event history.
  */
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, readdirSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { spawn } from "node:child_process"
@@ -17,6 +17,18 @@ if (args[0] === "--") args.shift()
 if (args.length === 0) {
   console.error("Usage: run-tests-isolated.mjs <command> [args...]")
   process.exit(2)
+}
+
+// Windows shells and Node 20 may pass npm's quoted glob through literally.
+// Expand only our test directories, and fail if a build produced no tests.
+if (args.includes("--test")) {
+  for (const dir of ["dist/__tests__", "dist/__tests__/xplat"]) {
+    const index = args.indexOf(dir + "/*.test.js")
+    if (index < 0) continue
+    const files = readdirSync(dir).filter(name => name.endsWith(".test.js")).sort()
+    if (!files.length) throw new Error(`No compiled tests found in ${dir}`)
+    args.splice(index, 1, ...files.map(name => join(dir, name)))
+  }
 }
 
 // Nested test fixtures often use Unix sockets. On macOS their whole path

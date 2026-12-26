@@ -6,7 +6,8 @@
 
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D18-green)](https://nodejs.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/ci-211%20passing-brightgreen)](#testing)
+[![Tests](https://github.com/yuigahamaaa/ai-ssh-tool/actions/workflows/test.yml/badge.svg)](https://github.com/yuigahamaaa/ai-ssh-tool/actions/workflows/test.yml)
+[![SSH matrix](https://github.com/yuigahamaaa/ai-ssh-tool/actions/workflows/cross-platform.yml/badge.svg)](https://github.com/yuigahamaaa/ai-ssh-tool/actions/workflows/cross-platform.yml)
 
 **[English](#english)** | **[中文](#中文)**
 
@@ -528,7 +529,7 @@ Transfers stage content next to the destination and verify it before publishing.
 npm run test:ci
 ```
 
-CI runs the stable fast suite: 211 tests across profile, logging, session, daemon IPC, scheduler, output store, virtual cwd, and scheduler IPC modules.
+CI runs the fast and transfer suites on Node 20, 22 and 24. Node 22 also builds the package and runs every top-level test with `npm run test:all`. A separate matrix exercises real loopback SSH on Ubuntu, macOS and Windows with PowerShell.
 
 Extended suites are available manually:
 
@@ -1099,7 +1100,7 @@ node dist/cli/ssh-exec.js daemon bg-exec --config server.json \
 npm run test:ci
 ```
 
-CI 默认运行稳定 fast 集合：211 个测试，覆盖 profile、logger、session、daemon IPC、scheduler、output store、virtual cwd、scheduler IPC 等模块。
+CI 在 Node 20、22 和 24 上运行快速回归和传输测试。Node 22 还会构建并检查发布包，用 `npm run test:all` 运行全部顶层测试文件。独立矩阵在 Ubuntu、macOS 和 Windows PowerShell 上使用真实的本机 SSH 服务验证。
 
 扩展测试可手动运行：
 
