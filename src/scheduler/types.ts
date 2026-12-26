@@ -74,7 +74,15 @@ export interface ScheduleRequest {
   background?: boolean
 }
 
+export type IncompleteOutput = Partial<Record<"stdout" | "stderr", true>>
+
 export interface ScheduledTask {
+  requestIdentity?: string
+  durableQueue?: true
+  submissionRejected?: true
+  submissionUncertain?: true
+  persistenceError?: string
+  outputIncomplete?: IncompleteOutput
   id: string
   agentId: string
   agentName?: string
@@ -116,6 +124,7 @@ export interface TaskOutputFiles {
 }
 
 export interface TaskOutputResult {
+  outputIncomplete?: IncompleteOutput
   stdout: string
   stderr: string
   stdoutBytes: number
@@ -141,10 +150,15 @@ export interface ScheduleDecision {
   reason: string
   recommendedNextStep?: string
   waitTimedOut?: boolean
+  deduplicated?: boolean
+  status?: ScheduledTaskStatus | "unknown"
+  waitError?: string
   result?: {
+    outputIncomplete?: IncompleteOutput
     stdout: string
     stderr: string
     code: number
+    status?: ScheduledTaskStatus
     signal?: string
     stdoutBytes?: number
     stderrBytes?: number
@@ -181,6 +195,7 @@ export interface VirtualCwdState {
 }
 
 export interface TaskRunResult {
+  timedOut?: boolean
   stdout: string
   stderr: string
   code: number
@@ -201,7 +216,7 @@ export interface TaskRunner {
   startBackground(
     task: ScheduledTask,
     onOutput: (stdout: string, stderr: string) => void,
-    onClose: (code: number, signal?: string) => void
+    onClose: (code: number, signal?: string, timedOut?: boolean) => void
   ): { stop: () => void } | void
 }
 

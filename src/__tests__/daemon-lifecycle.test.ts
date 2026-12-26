@@ -310,17 +310,19 @@ describe("SSHDaemon", () => {
     it("rejects new connects once stopping has begun", async () => {
       daemon = new SSHDaemon({ pipePath, idleTimeoutMs: 60000 })
       await daemon.start()
-      ;(daemon as any).stopping = true
-
       const client = new DaemonClient(pipePath)
-      await client.connect()
-
-      const resp = await client.connectHostJson(
-        JSON.stringify({ target: { host: "10.0.0.9", username: "root" } }),
-      )
-      assert.equal(resp.ok, false)
-      assert.ok((resp as any).error.includes("shutting down"))
-      client.disconnect()
+      ;(daemon as any).stopping = true
+      try {
+        await client.connect()
+        const resp = await client.connectHostJson(
+          JSON.stringify({ target: { host: "10.0.0.9", username: "root" } }),
+        )
+        assert.equal(resp.ok, false)
+        assert.ok((resp as any).error.includes("shutting down"))
+      } finally {
+        client.disconnect()
+        ;(daemon as any).stopping = false
+      }
     })
 
     it("waits for in-flight connects to settle during stop()", async () => {
@@ -377,7 +379,7 @@ describe("SSHDaemon", () => {
   })
 
   describe("scheduler abort", () => {
-    it("should abort active scheduler tasks through IPC without starting queued work", async () => {
+    it("keeps global scheduler abort internal and checks agent ownership for targeted IPC", async () => {
       const runner = new FakeSchedulerRunner()
       const scheduler = new SchedulerService({
         persistence: new PersistenceStore(join(tmpDir, "scheduler")),
@@ -408,10 +410,15 @@ describe("SSHDaemon", () => {
       assert.equal((second.data as any).action, "queued")
       assert.deepEqual(runner.started, [(first.data as any).taskId])
 
-      const aborted = await client.abortActiveTasks("fatal test")
-
-      assert.equal(aborted.ok, true)
-      assert.deepEqual(aborted.data, { cancelled: 2, cancelFailed: 0 })
+      const firstId = (first.data as any).taskId
+      const secondId = (second.data as any).taskId
+      assert.equal((await client.cancelTask(firstId, { id: "agent-b", clientType: "mcp" })).ok, false)
+      assert.equal((await client.dequeueTask(secondId, { id: "agent-a", clientType: "cli" })).ok, false)
+      const attempted = await client.send({ id: "legacy", action: "abortActiveTasks", params: { reason: "fatal test" } } as any)
+      assert.equal(attempted.ok, false)
+      assert.equal(scheduler.getTask(firstId)?.status, "running")
+      assert.equal(scheduler.getTask(secondId)?.status, "queued")
+      assert.deepEqual(scheduler.abortActiveTasks("fatal test"), { cancelled: 2, cancelFailed: 0 })
       assert.deepEqual(runner.started, [(first.data as any).taskId])
       assert.equal(scheduler.queueStatus("host-1").running.length, 0)
       assert.equal(scheduler.queueStatus("host-1").queued.length, 0)

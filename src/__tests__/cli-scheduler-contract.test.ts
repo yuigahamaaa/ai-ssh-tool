@@ -99,7 +99,7 @@ describe("CLI scheduler contract", () => {
     assert.equal(fake.connectedConfigJson, configJson)
     assert.equal(fake.execCalled, false)
     assert.equal(fake.disconnected, true)
-    assert.equal(process.exitCode, 0)
+    assert.equal(process.exitCode, 1)
 
     assert.equal(fake.scheduled.scheduler, "auto")
     assert.equal(fake.scheduled.command, "npm test")

@@ -113,7 +113,7 @@ describe("BatchedPersistenceStore", () => {
   it("inherits read-side methods from PersistenceStore", () => {
     // loadAllTasks, restore, saveVirtualCwdMap, loadVirtualCwdMap must all
     // work directly on the batched instance.
-    batch.saveTask(makeTask("queued-1", "queued"))
+    batch.saveTaskSync({ ...makeTask("queued-1", "queued"), durableQueue: true, requestIdentity: "fixture" })
     batch.saveTask(makeTask("running-1", "running"))
     batch.flushSync()
 

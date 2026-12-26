@@ -45,16 +45,18 @@ function instantRunner(): TaskRunner {
 // delay should be very small.
 async function waitUntilFinished(scheduler: SchedulerService, ids: string[], timeoutMs = 1000): Promise<void> {
   const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
+  while (true) {
     const remaining = ids.filter((id) => {
       const t = scheduler.getTask(id)
       if (!t) return true
       return t.status !== "completed" && t.status !== "failed" && t.status !== "cancelled"
     })
     if (remaining.length === 0) return
+    if (Date.now() >= deadline) {
+      throw new Error(`waitUntilFinished: timed out waiting for ${remaining.join(", ")}`)
+    }
     await new Promise((r) => setTimeout(r, 5))
   }
-  throw new Error(`waitUntilFinished: timed out waiting for ${ids.join(", ")}`)
 }
 
 function makeRequest(agent: AgentIdentity, host: HostIdentity, command: string): ScheduleRequest {

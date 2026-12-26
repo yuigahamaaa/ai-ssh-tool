@@ -8,7 +8,7 @@ import { join } from "node:path"
 
 describe("DaemonClient daemon IPC compatibility", () => {
   it("tries legacy daemon socket candidates when the preferred socket is absent", async () => {
-    const tmp = mkdtempSync(join(tmpdir(), "daemon-client-compat-"))
+    const tmp = mkdtempSync(join(tmpdir(), "dcc-"))
     const preferred = process.platform === "win32"
       ? `\\\\.\\pipe\\ssh-tool-test-missing-${process.pid}-${Date.now()}`
       : join(tmp, "missing.sock")
@@ -38,7 +38,7 @@ describe("DaemonClient daemon IPC compatibility", () => {
   })
 
   it("does not continue to fallback candidates after an explicit disconnect", async () => {
-    const tmp = mkdtempSync(join(tmpdir(), "daemon-client-disconnect-"))
+    const tmp = mkdtempSync(join(tmpdir(), "dcd-"))
     const preferred = process.platform === "win32"
       ? `\\\\.\\pipe\\ssh-tool-test-disconnect-missing-${process.pid}-${Date.now()}`
       : join(tmp, "missing.sock")

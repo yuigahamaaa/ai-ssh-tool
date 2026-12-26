@@ -1,89 +1,152 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
+import { mkdtempSync, rmSync } from "node:fs"
+import { join } from "node:path"
+import { tmpdir } from "node:os"
+import { fileURLToPath } from "node:url"
 
-/**
- * P2-8: regression test for the wrapTool helper used in mcp-server.ts.
- *
- * The wrapper is a local function inside main() — to test it we re-create
- * the same shape here. The contract:
- *  - successful handlers pass through unchanged
- *  - thrown errors become an { isError: true, content: [{ type: "text", text }] }
- *    envelope with the tool name and the error message
- *  - the error message is preserved verbatim (not double-wrapped)
- *
- * If the production helper diverges, the build still succeeds (TypeScript
- * types are duplicated) but this test fails fast.
- */
-
-function makeWrapTool(log: (msg: string) => void) {
-  return <Args, Ret extends { content: Array<{ type: "text"; text: string }> }>(
-    name: string,
-    fn: (args: Args) => Promise<Ret>,
-  ) => {
-    return async (args: Args): Promise<Ret | (Ret & { isError: true })> => {
-      try {
-        return await fn(args)
-      } catch (e) {
-        const err = e as Error
-        const detail = (err.stack ?? err.message).split("\n").slice(0, 4).join("\n")
-        log(`Tool ${name} threw: ${err.message}\n${detail}`)
-        return {
-          isError: true,
-          content: [{ type: "text" as const, text: `[${name}] ${err.message}` }],
-        } as Ret & { isError: true }
-      }
-    }
+// Exercise the actual handlers over stdio. Stub the daemon boundary in a
+// disposable child so neither a real socket nor a remote host is contacted.
+function runServer(script: string, calls: object[] = [], listTools = false) {
+  const home = mkdtempSync(join(tmpdir(), "ssh-mcp-wire-"))
+  try {
+    const messages = [
+      { id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1" } } },
+      { method: "notifications/initialized" },
+      ...(listTools ? [{ id: "tools", method: "tools/list" }] : []),
+      ...calls.map((params, i) => ({ id: i + 2, method: "tools/call", params })),
+    ]
+    return spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+      cwd: fileURLToPath(new URL("../", import.meta.url)),
+      input: messages.map(m => JSON.stringify({ jsonrpc: "2.0", ...m })).join("\n") + "\n",
+      timeout: 8000, encoding: "utf8",
+      env: { ...process.env, HOME: home, USERPROFILE: home, SSH_TOOL_DATA_DIR: home,
+        SSH_TOOL_CACHE_DIR: home, SSH_TOOL_SOCKET_DIR: home, SSH_TOOL_LOG_DIR: home, SSH_TOOL_MCP_RESPONSE: "compact" },
+    })
+  } finally {
+    rmSync(home, { recursive: true, force: true })
   }
 }
 
-describe("wrapTool P2-8: error envelope contract", () => {
-  it("passes through successful handler results unchanged", async () => {
-    const logs: string[] = []
-    const wrapTool = makeWrapTool((m) => logs.push(m))
-    const wrapped = wrapTool("ssh_exec", async (args: { x: number }) => ({
-      content: [{ type: "text" as const, text: `ok ${args.x}` }],
-    }))
-    const r = await wrapped({ x: 42 })
-    assert.deepEqual(r, { content: [{ type: "text", text: "ok 42" }] })
-    assert.equal((r as any).isError, undefined, "isError should not be set on success")
-    assert.equal(logs.length, 0, "no log on success")
+describe("MCP stdio contracts", () => {
+  it("returns status without fetching logs and preserves errors and explicit full output", () => {
+    const child = runServer(`
+      import { DaemonClient } from "./daemon-client.js"
+      Object.assign(DaemonClient.prototype, {
+        ensureDaemon: async () => {},
+        getTaskStatus: async id => {
+          if (id === "missing") throw new Error("fixture missing")
+          if (id === "unknown") throw Object.assign(new Error("IPC timeout"), { taskId: "t_pending" })
+          const loss = id === "loss" ? { outputIncomplete: { stderr: true }, persistenceError: "fixture persistence error" } : {}
+          return {ok:true, data:{id, status:"completed", exitCode:0, stdoutTail:"duplicate", ...loss}}
+        },
+        getTaskOutput: async (id,mode) => {
+          if (mode !== "full") throw new Error("unexpected output fetch")
+          return {ok:true, data:{stdout:"完整日志",stderr:""}}
+        }
+      })
+      await import("./mcp-server.js")
+    `, ["status", "full", "missing", "unknown", "loss"].map(mode => ({
+      name: "ssh_exec_status", arguments: { task_id: mode, mode: ["missing", "unknown"].includes(mode) ? "tail" : mode === "loss" ? "status" : mode },
+    })))
+    assert.equal(child.status, 0, child.stderr)
+    const responses = child.stdout.trim().split("\n").map(line => JSON.parse(line))
+    const result = (id: number) => responses.find(r => r.id === id).result
+    const body = (id: number) => JSON.parse(result(id).content[0].text)
+    assert.deepEqual(body(2).data, {task:{id:"status",status:"completed",exitCode:0},mode:"status"})
+    assert.equal(body(3).data.output.stdout, "完整日志")
+    assert.doesNotMatch(result(3).content[0].text, /duplicate/)
+    assert.equal(result(4).isError, true)
+    assert.equal(body(4).ok, false)
+    assert.equal(body(4).error, "fixture missing")
+    assert.match(body(4).agentGuidance[0], /ssh_exec_status/)
+    assert.deepEqual(body(5).data, { taskId: "t_pending", status: "unknown" })
+    assert.match(body(5).agentGuidance[0], /Do not rerun/)
+    assert.deepEqual(body(6).data.task.outputIncomplete, { stderr: true })
+    assert.equal(body(6).data.task.persistenceError, "fixture persistence error")
+    assert.match(body(6).agentGuidance.at(-1), /could not be saved/)
   })
 
-  it("catches synchronous throws and returns a structured error envelope", async () => {
-    const logs: string[] = []
-    const wrapTool = makeWrapTool((m) => logs.push(m))
-    const wrapped = wrapTool("ssh_read_file", async () => {
-      throw new Error("boom")
-    })
-    const r = await (wrapped as any)({})
-    assert.equal(r.isError, true)
-    assert.equal(r.content[0].type, "text")
-    assert.ok(r.content[0].text.startsWith("[ssh_read_file] "), `prefixed with tool name: ${r.content[0].text}`)
-    assert.ok(r.content[0].text.includes("boom"), "preserves the original error message")
-    assert.equal(logs.length, 1, "logs the stack for debugging")
-    assert.ok(logs[0].includes("ssh_read_file"))
-    assert.ok(logs[0].includes("boom"))
+  it("submits ssh_schedule and managed schedule without waiting, keeps exec waiting, and preserves unknown IDs", () => {
+    const profile_json = JSON.stringify({ id: "test", name: "test", chain: [{ host: "fixture.invalid", auth: { username: "test" } }] })
+    const child = runServer(`
+      import { DaemonClient } from "./daemon-client.js"
+      import { CommandRegistryStore } from "./command-registry.js"
+      CommandRegistryStore.prototype.get = (project,name) => ({
+        project, name, command: "echo " + name, execution: {mode: "schedule"},
+      })
+      const seen = new Map()
+      const waitAllowed = new Set(["echo direct-exec", "echo managed-exec"])
+      DaemonClient.prototype.ensureDaemon = async () => {}
+      DaemonClient.prototype.connectHostJson = async () => ({ ok: true, data: { sessionId: "fixture" } })
+      DaemonClient.prototype.send = async (request, limit) => {
+        const { id, action, params } = request
+        if (action === "submitSchedule") {
+          if (seen.has(params.id) || Array.from(seen.values()).includes(params.command)) process.exit(42)
+          seen.set(params.id, params.command)
+          if (params.command === "echo unknown-submit") throw new Error("socket closed")
+          return { id, ok:true, data:{ action:"run_now", taskId:params.id, reason:action } }
+        }
+        if (action === "waitTask") {
+          if (!waitAllowed.delete(seen.get(params.taskId)) || limit !== 125000) process.exit(43)
+          return { id, ok:true, data:{ status:"completed", result:{ status:"completed", code:0, stdout:"from waitTask", stderr:"" } } }
+        }
+        process.exit(44)
+      }
+      await import("./mcp-server.js")
+    `, [
+      { name: "ssh_schedule", arguments: { profile_json, command: "echo submitted" } },
+      { name: "ssh_command_run", arguments: { profile_json, project: "test", name: "managed-scheduled" } },
+      { name: "ssh_exec", arguments: { profile_json, command: "echo direct-exec" } },
+      { name: "ssh_command_run", arguments: { profile_json, project: "test", name: "managed-exec", execution_mode: "exec" } },
+      { name: "ssh_schedule", arguments: { profile_json, command: "echo unknown-submit" } },
+    ], true)
+    assert.equal(child.status, 0, child.stderr)
+    const responses = child.stdout.trim().split("\n").map(line => JSON.parse(line))
+    assert.equal(responses.find(r => r.id === "tools").result.tools.length, 38)
+    const body = (id: number) => JSON.parse(responses.find(r => r.id === id).result.content[0].text)
+    assert.match(body(2).data.taskId, /^t_/)
+    assert.equal(body(2).data.reason, "submitSchedule")
+    assert.equal(body(2).data.result, undefined)
+    assert.match(body(3).data.run.taskId, /^t_/)
+    assert.equal(body(3).data.run.decision.result, undefined)
+    assert.equal(body(4).data.result.stdout, "from waitTask")
+    assert.equal(body(5).data.run.decision.result.stdout, "from waitTask")
+    assert.equal(body(6).ok, false)
+    assert.match(body(6).data.taskId, /^t_/)
+    assert.equal(body(6).data.status, "unknown")
+    assert.match(body(6).agentGuidance[0], /Do not rerun/)
   })
 
-  it("catches rejected promises (async throws)", async () => {
-    const logs: string[] = []
-    const wrapTool = makeWrapTool((m) => logs.push(m))
-    const wrapped = wrapTool("ssh_exec", async () => {
-      return await Promise.reject(new Error("async boom"))
-    })
-    const r = await (wrapped as any)({})
-    assert.equal(r.isError, true)
-    assert.ok(r.content[0].text.includes("async boom"))
+  it("never sends a daemon-wide cancellation when a client loses stdio", () => {
+    const child = runServer(`
+      import { DaemonClient } from "./daemon-client.js"
+      DaemonClient.prototype.send = async () => { process.exit(42) }
+      await import("./mcp-server.js")
+      process.emit("uncaughtException", new Error("write EPIPE"))
+    `)
+    assert.match(child.stderr, /Fatal error: write EPIPE/)
+    assert.equal(child.status, 1)
   })
 
-  it("preserves tool name in error envelope (not the original message)", async () => {
-    const logs: string[] = []
-    const wrapTool = makeWrapTool((m) => logs.push(m))
-    const wrapped = wrapTool("specific_tool_name", async () => {
-      throw new Error("inner")
-    })
-    const r = await (wrapped as any)({})
-    assert.ok(r.content[0].text.includes("specific_tool_name"), "tool name appears in envelope")
-    assert.ok(r.content[0].text.includes("inner"), "original error appears in envelope")
+  it("does not replay a write after an uncertain connection failure", () => {
+    const child = runServer(`
+      import { SSHGateway } from "./gateway.js"
+      let attempts=0
+      SSHGateway.prototype.connectByChain = async function() {
+        this.sessions.getConnection = () => ({
+          getHostId: () => "host", getFinalClient: () => ({ sftp(cb) {
+            if (++attempts > 1) process.exit(42)
+            cb(new Error("ECONNRESET"))
+          } })
+        })
+        return {id:"mock"}
+      }
+      await import("./mcp-server.js")
+    `, [{name:"ssh_write_file",arguments:{ path:"/file",content:"text",
+      profile_json:JSON.stringify({id:"test",name:"test",chain:[{host:"fixture.invalid",auth:{username:"test"}}]}) }}])
+    assert.equal(child.status, 0, child.stderr)
+    assert.match(child.stdout, /Verify the destination before retrying/)
   })
 })

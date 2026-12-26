@@ -9,13 +9,15 @@ import { log, logError, printErrorAndLogPath } from "../logger.js"
 import { ProfileManager } from "../profile-manager.js"
 import type { SSHProfile } from "../types.js"
 import type { ScheduleRequest, AgentIdentity, HostIdentity, TaskIntent, TaskCost, TaskUrgency } from "../scheduler/types.js"
-import { targetIdentityHash } from "../mcp-scheduler-contract.js"
+import { printScheduledResponse, printScheduleError } from "./scheduled-result.js"
+import { profileToLegacyConfigJson, targetIdentityHash } from "../mcp-scheduler-contract.js"
 
 interface DaemonCommandClient {
   ensureDaemon(opts?: { debug?: boolean; label?: string }): Promise<void>
   connectHost(configPath: string): Promise<any>
   connectHostJson(configJson: string): Promise<any>
   schedule(req: Record<string, unknown>): Promise<any>
+  submitSchedule?(req: Record<string, unknown>): Promise<any>
   disconnect(): void
 }
 
@@ -43,34 +45,6 @@ function parsePositiveInt(flag: string, value: string): number {
 
 function createClient(): DaemonClient {
   return new DaemonClient()
-}
-
-/**
- * Convert a profile to legacy config JSON string
- */
-function profileToLegacyConfigJson(profile: SSHProfile): string {
-  const chain = profile.chain
-  const target = chain[chain.length - 1]
-  const gateways = chain.slice(0, -1)
-  
-  const legacyConfig = {
-    gateways: gateways.map(g => ({
-      host: g.host,
-      port: g.port,
-      username: g.auth.username,
-      password: g.auth.password,
-      privateKey: g.auth.privateKey
-    })),
-    target: {
-      host: target.host,
-      port: target.port,
-      username: target.auth.username,
-      password: target.auth.password,
-      privateKey: target.auth.privateKey
-    }
-  }
-  
-  return JSON.stringify(legacyConfig)
 }
 
 function hostIdentityFromConfigJson(configJson: string | undefined): { targetHost: string; targetUser: string; hostKey: string | undefined } {
@@ -142,6 +116,7 @@ export async function handleDaemonExec(args: string[], deps: DaemonCommandDeps =
   let profileJson: string | undefined
   let command: string | undefined
   let scheduler: "auto" | "bypass" = "auto"
+  let submit = false
   let reason: string | undefined
   let intent: TaskIntent | undefined
   let cost: TaskCost | undefined
@@ -162,6 +137,8 @@ export async function handleDaemonExec(args: string[], deps: DaemonCommandDeps =
       profileJson = args[++i]
     } else if (args[i] === "--command" && i + 1 < args.length) {
       command = args[++i]
+    } else if (args[i] === "--submit") {
+      submit = true
     } else if (args[i] === "--scheduler" && i + 1 < args.length) {
       scheduler = parseEnum("--scheduler", args[++i], ["auto", "bypass"] as const)
     } else if (args[i] === "--reason" && i + 1 < args.length) {
@@ -279,33 +256,13 @@ export async function handleDaemonExec(args: string[], deps: DaemonCommandDeps =
     }
 
     log("daemon-cli", `Scheduling: ${command} (scheduler=${scheduler})`)
-    const schedResp = await client.schedule(scheduleReq as unknown as Record<string, unknown>)
-    if (!schedResp.ok) {
-      log("daemon-cli", `Schedule failed: ${(schedResp as any).error}`)
-      printErrorAndLogPath((schedResp as any).error)
-      process.exitCode = 1
-      return
-    }
-
-    const decision = schedResp.data as any
-    log("daemon-cli", `Decision: ${decision.action}`)
-
-    if (decision.action === "run_now" && decision.result) {
-      if (decision.result.stdout) process.stdout.write(decision.result.stdout)
-      if (decision.result.stderr) process.stderr.write(decision.result.stderr)
-      if (decision.result.truncated) {
-        console.error(`\n[ssh-exec] output truncated; full output files:`)
-        console.error(`[ssh-exec] stdout: ${decision.result.stdoutPath}`)
-        console.error(`[ssh-exec] stderr: ${decision.result.stderrPath}`)
-      }
-      process.exitCode = decision.result.code ?? 0
-    } else {
-      console.log(JSON.stringify(decision, null, 2))
-      process.exitCode = 0
-    }
+    const request = scheduleReq as unknown as Record<string, unknown>
+    if (submit && !client.submitSchedule) throw new Error("Daemon client does not support submission")
+    const schedResp = submit ? await client.submitSchedule!(request) : await client.schedule(request)
+    printScheduledResponse(schedResp, submit, typeof request.id === "string" ? request.id : undefined)
   } catch (err: any) {
     logError("daemon-cli", "daemon exec failed", err)
-    printErrorAndLogPath(err.message)
+    printScheduleError(err)
     process.exitCode = 1
   } finally {
     client.disconnect()

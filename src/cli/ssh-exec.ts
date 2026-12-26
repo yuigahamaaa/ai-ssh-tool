@@ -17,8 +17,9 @@
  * }
  */
 
-import { readFileSync } from "fs"
+import { existsSync, readFileSync, realpathSync } from "fs"
 import { resolve } from "path"
+import { pathToFileURL } from "url"
 import { checkDeps } from "../check-deps.js"
 import { SSHGateway } from "../gateway.js"
 import { remoteExec } from "../remote-shell.js"
@@ -37,7 +38,8 @@ import { enableDebug, log, logError, printErrorAndLogPath } from "../logger.js"
 import type { ScheduleRequest, AgentIdentity, HostIdentity, TaskIntent, TaskCost, TaskUrgency } from "../scheduler/types.js"
 import { ProfileManager } from "../profile-manager.js"
 import type { SSHHostKeyOptions, SSHProfile } from "../types.js"
-import { targetIdentityHash } from "../mcp-scheduler-contract.js"
+import { printScheduledResponse, printScheduleError } from "./scheduled-result.js"
+import { profileToLegacyConfigJson, targetIdentityHash } from "../mcp-scheduler-contract.js"
 
 interface HostConfig extends SSHHostKeyOptions {
   host: string
@@ -80,6 +82,7 @@ function parseArgs(): {
   shell: boolean;
   debug: boolean;
   scheduler: "auto" | "bypass";
+  submit: boolean;
   reason?: string;
   intent?: TaskIntent;
   cost?: TaskCost;
@@ -98,6 +101,7 @@ function parseArgs(): {
   let shell = false
   let debug = false
   let scheduler: "auto" | "bypass" = "auto"
+  let submit = false
   let reason: string | undefined
   let intent: TaskIntent | undefined
   let cost: TaskCost | undefined
@@ -122,6 +126,8 @@ function parseArgs(): {
       shell = true
     } else if (args[i] === "--debug") {
       debug = true
+    } else if (args[i] === "--submit") {
+      submit = true
     } else if (args[i] === "--scheduler" && i + 1 < args.length) {
       scheduler = parseEnum("--scheduler", args[++i], ["auto", "bypass"] as const)
     } else if (args[i] === "--reason" && i + 1 < args.length) {
@@ -163,6 +169,7 @@ function parseArgs(): {
 	  ssh-exec mcp [--config <json文件>|--profile-name <名称>]       启动 MCP server
 
 调度参数:
+	  --submit                    持久化受理后返回任务 ID
 	  --scheduler auto|bypass     默认 auto；bypass 跳过排队但仍记录任务
 	  --intent ${INTENTS.join("|")}
 	  --cost ${COSTS.join("|")}
@@ -212,37 +219,14 @@ Profile 格式:
     }
   }
 
-  return { configPath, configJson, profileName, profileJson, command, shell, debug, scheduler, reason, intent, cost, urgency, ifBusy, force, cwd, timeout }
+  return { configPath, configJson, profileName, profileJson, command, shell, debug, scheduler, submit, reason, intent, cost, urgency, ifBusy, force, cwd, timeout }
 }
 
 /**
  * Convert a profile (or legacy config) to SshExecConfig
  */
 function profileToLegacyConfig(profile: SSHProfile): SshExecConfig {
-  const chain = ProfileManager.chainFromProfile(profile)
-  const target = chain[chain.length - 1]
-  const gateways = chain.slice(0, -1)
-  
-  return {
-    gateways: gateways.map(g => ({
-      host: g.host,
-      port: g.port,
-      username: g.auth.username,
-      password: g.auth.password,
-      privateKey: g.auth.privateKey,
-      ...(g.strictHostKeyChecking !== undefined ? { strictHostKeyChecking: g.strictHostKeyChecking } : {}),
-      ...(g.knownHostsPath !== undefined ? { knownHostsPath: g.knownHostsPath } : {}),
-    })),
-    target: {
-      host: target.host,
-      port: target.port,
-      username: target.auth.username,
-      password: target.auth.password,
-      privateKey: target.auth.privateKey,
-      ...(target.strictHostKeyChecking !== undefined ? { strictHostKeyChecking: target.strictHostKeyChecking } : {}),
-      ...(target.knownHostsPath !== undefined ? { knownHostsPath: target.knownHostsPath } : {}),
-    }
-  }
+  return JSON.parse(profileToLegacyConfigJson(profile)) as SshExecConfig
 }
 
 /**
@@ -429,6 +413,7 @@ async function execScheduledCommand(
   command: string,
   opts: {
     scheduler: "auto" | "bypass"
+    submit: boolean
     reason?: string
     intent?: TaskIntent
     cost?: TaskCost
@@ -482,30 +467,12 @@ async function execScheduledCommand(
       force: opts.force,
     }
 
-    const schedResp = await client.schedule(scheduleReq as unknown as Record<string, unknown>)
-    if (!schedResp.ok) {
-      console.error(`Schedule failed: ${(schedResp as any).error}`)
-      process.exitCode = 1
-      return
-    }
-
-    const decision = schedResp.data as any
-    if (decision.action === "run_now" && decision.result) {
-      if (decision.result.stdout) process.stdout.write(decision.result.stdout)
-      if (decision.result.stderr) process.stderr.write(decision.result.stderr)
-      if (decision.result.truncated) {
-        console.error(`\n[ssh-exec] output truncated; full output files:`)
-        console.error(`[ssh-exec] stdout: ${decision.result.stdoutPath}`)
-        console.error(`[ssh-exec] stderr: ${decision.result.stderrPath}`)
-      }
-      process.exitCode = decision.result.code ?? 0
-    } else {
-      console.log(JSON.stringify(decision, null, 2))
-      process.exitCode = 0
-    }
+    const request = scheduleReq as unknown as Record<string, unknown>
+    const schedResp = opts.submit ? await client.submitSchedule(request) : await client.schedule(request)
+    printScheduledResponse(schedResp, opts.submit, typeof request.id === "string" ? request.id : undefined)
   } catch (err: any) {
     logError("exec-scheduled", "scheduled exec failed", err)
-    printErrorAndLogPath(err.message)
+    printScheduleError(err)
     process.exitCode = 1
   } finally {
     client.disconnect()
@@ -515,6 +482,9 @@ async function execScheduledCommand(
 function createClient(): DaemonClient {
   return new DaemonClient()
 }
+
+export { scheduleDecisionExitCode } from "./scheduled-result.js"
+
 
 export async function handleDaemonTransfer(args: string[]): Promise<void> {
   let configPath: string | undefined
@@ -992,7 +962,7 @@ async function main() {
   }
 
   // Original behavior: direct connection (no daemon)
-  const { configPath, configJson, profileName, profileJson, command, shell, scheduler, reason, intent, cost, urgency, ifBusy, force, cwd, timeout } = parseArgs()
+  const { configPath, configJson, profileName, profileJson, command, shell, scheduler, submit, reason, intent, cost, urgency, ifBusy, force, cwd, timeout } = parseArgs()
 
   if (!configPath && !configJson && !profileName && !profileJson) {
     console.error("错误: 必须指定 --config <json 文件路径> 或 --config-json '<json 字符串>' 或 --profile-name <profile 名称> 或 --profile-json '<json 字符串>'")
@@ -1018,15 +988,17 @@ async function main() {
   if (shell) {
     await interactiveShell(config)
   } else if (command) {
-    await execScheduledCommand(config, command, { scheduler, reason, intent, cost, urgency, ifBusy, force, cwd, timeout, profileName })
+    await execScheduledCommand(config, command, { scheduler, submit, reason, intent, cost, urgency, ifBusy, force, cwd, timeout, profileName })
   } else {
     console.error("错误: 必须指定 --command <命令> 或 --shell")
     process.exit(1)
   }
 }
 
-main().catch((err) => {
-  logError("main", "fatal error", err)
-  printErrorAndLogPath(err.message)
-  process.exit(1)
-})
+if (process.argv[1] && existsSync(process.argv[1]) && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
+  main().catch((err) => {
+    logError("main", "fatal error", err)
+    printErrorAndLogPath(err.message)
+    process.exit(1)
+  })
+}

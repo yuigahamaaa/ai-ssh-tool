@@ -30,7 +30,7 @@ import { enableDebug, log } from "./logger.js"
 import { checkDeps } from "./check-deps.js"
 import type { SSHProfile, SSHHostConfig, SSHHostKeyOptions, SecurityPolicy } from "./types.js"
 import { DaemonClient } from "./daemon-client.js"
-import type { AgentIdentity, CwdSource, HostIdentity, TaskIntent, TaskCost, TaskUrgency, ScheduleDecision } from "./scheduler/types.js"
+import type { AgentIdentity, CwdSource, HostIdentity, TaskIntent, TaskCost, TaskUrgency, ScheduleDecision, ScheduledTask } from "./scheduler/types.js"
 import { createMcpScheduleRequest, profileToLegacyConfigJson, targetIdentityHash } from "./mcp-scheduler-contract.js"
 import {
   guidanceForTaskStatus,
@@ -41,6 +41,7 @@ import {
   mcpEnvelope,
   mcpErrorEnvelope,
   scheduleDecisionEnvelope,
+  statusSummary,
 } from "./mcp-response.js"
 import { randomUUID } from "crypto"
 import { assertOctalMode, shellQuote } from "./shell-quote.js"
@@ -148,6 +149,7 @@ function loadPolicy(): SecurityPolicy | null {
 
 // Type for client cache entry
 interface ClientCacheEntry {
+  cacheKey: string
   client: any
   forwardManager: PortForwardManager
   sessionId: string
@@ -229,9 +231,13 @@ export async function writeRemoteFileViaSftp(
   content: string | Buffer,
   mode?: string,
 ): Promise<void> {
-  const fs = await createRemoteFs(client)
   await sftpMkdirP(client, remoteParentDir(path))
-  await fs.writeFile(path, content, mode ? { mode: parseInt(assertOctalMode(mode), 8) } : undefined)
+  const fs = await createRemoteFs(client)
+  try {
+    await fs.writeFile(path, content, mode ? { mode: parseInt(assertOctalMode(mode), 8) } : undefined)
+  } finally {
+    try { fs.close() } catch { /* preserve the result of the write */ }
+  }
 }
 
 /**
@@ -322,14 +328,16 @@ async function main() {
   // first-time calls for the same profile share ONE underlying SSH connect
   // instead of each racing to build its own full chain (which would create
   // C×hopCount clients and leak all but the last into the session map).
-  const pendingConnections = new Map<string, Promise<{ client: any; forwardManager: PortForwardManager; hostId: string }>>()
+  const pendingConnections = new Map<string, Promise<ClientCacheEntry>>()
+
+  const closing = new Map<string, Promise<void>>()
 
   // Helper: Get or create SSH connection for a profile
   async function getClientForProfile(
     profileName: string | undefined,
     profileJson: string | undefined,
     profileFile: string | undefined,
-  ): Promise<{ client: any; forwardManager: PortForwardManager; hostId: string }> {
+  ): Promise<ClientCacheEntry> {
     let profile: SSHProfile | undefined
 
     if (profileName) {
@@ -391,6 +399,9 @@ async function main() {
 
     const cacheKey = profileName || JSON.stringify(profile)
 
+    const cleanup = closing.get(cacheKey)
+    if (cleanup) await cleanup
+
     // Check cached entry health before reusing. When the underlying SSH
     // session drops (network blip, server restart, idle timeout from the
     // remote side), SSHConnection marks itself disconnected. Without this
@@ -407,19 +418,8 @@ async function main() {
       }
       // Stale cache entry — evict and reconnect.
       log("mcp", `Cached session ${cached.sessionId.slice(0, 8)} is not connected (status: ${cachedSession?.status ?? "unknown"}), reconnecting...`)
-      clientCache.delete(cacheKey)
-      // 必须先停掉 forwardManager 持有的本地 net.Server，否则端口会被孤儿
-      // server 占住，重建同端口的 forward 会失败，用户只能重启 MCP 才能恢复。
-      try {
-        await cached.forwardManager.stopAll()
-      } catch {
-        // best-effort cleanup
-      }
-      try {
-        await gw.disconnect(cached.sessionId)
-      } catch {
-        // best-effort cleanup; the session may already be gone
-      }
+      await evictClientCache(cached)
+      return getClientForProfile(profileName, profileJson, profileFile)
     }
 
     // A concurrent request may already be establishing this profile's
@@ -441,8 +441,9 @@ async function main() {
       const forwardManager = new PortForwardManager(client)
       log("mcp", `Connected to ${targetHost.host} (profile: ${currentProfile.name})`)
 
-      clientCache.set(cacheKey, { client, forwardManager, sessionId: session.id, hostId: connection.getHostId() })
-      return { client, forwardManager, hostId: connection.getHostId() }
+      const entry = { cacheKey, client, forwardManager, sessionId: session.id, hostId: connection.getHostId() }
+      clientCache.set(cacheKey, entry)
+      return entry
     })().finally(() => {
       // Drop the in-flight entry only if it's still the one we registered
       // (a later re-registration after eviction must not be clobbered).
@@ -454,47 +455,18 @@ async function main() {
     return connectPromise
   }
 
-  /**
-   * Evict a cached client entry so the next getClientForProfile call
-   * reconnects. Used after a connection error mid-operation so a single
-   * retry can succeed with a fresh session.
-   *
-   * 必须做完整清理：先停 forwardManager（释放本地端口），再 disconnect
-   * session（从 gw.sessions 移除）。只删 cache 会导致：
-   *  - 本地 net.Server 孤儿监听，重建同端口 forward 失败 → 必须重启 MCP
-   *  - gw.sessions 累积死 session，最终撑爆 maxSessions
-   */
-  async function evictClientCache(profileName: string | undefined, profileJson: string | undefined, profileFile: string | undefined): Promise<string> {
-    let key: string | undefined
-    if (profileName) {
-      key = profileName
-    } else {
-      let profile: SSHProfile | undefined
-      if (profileFile) {
-        profile = profileManager.loadFromFile(profileFile)
-      } else if (profileJson) {
-        profile = JSON.parse(profileJson) as SSHProfile
-      } else if (initialConfig) {
-        profile = { id: "default", name: "default", chain: [] } as SSHProfile
-      }
-      key = profile ? JSON.stringify(profile) : undefined
-    }
-    if (key && clientCache.has(key)) {
-      const cached = clientCache.get(key)!
-      log("mcp", `Evicting stale client cache entry for ${key.slice(0, 40)} (session ${cached.sessionId.slice(0, 8)})`)
-      clientCache.delete(key)
-      try {
-        await cached.forwardManager.stopAll()
-      } catch {
-        // best-effort cleanup
-      }
-      try {
-        await gw.disconnect(cached.sessionId)
-      } catch {
-        // best-effort cleanup; the session may already be gone
-      }
-    }
-    return key ?? ""
+  // A delayed failure from an old operation must not evict its replacement.
+  // Serialize teardown with reconnect so SessionManager cannot reuse a closing client.
+  async function evictClientCache(entry: ClientCacheEntry): Promise<void> {
+    const { cacheKey, sessionId } = entry
+    if (clientCache.get(cacheKey) !== entry) return closing.get(cacheKey)
+    clientCache.delete(cacheKey)
+    const cleanup = (async () => {
+      try { await entry.forwardManager.stopAll() } catch { /* best effort */ }
+      try { await gw.disconnect(sessionId) } catch { /* already disconnected */ }
+    })()
+    closing.set(cacheKey, cleanup)
+    try { await cleanup } finally { closing.delete(cacheKey) }
   }
 
   /**
@@ -507,37 +479,27 @@ async function main() {
     return /socket closed|EPIPE|ECONNRESET|ECONNREFUSED|ETIMEDOUT|connection lost|not connected|Failed to open SFTP|Stream error|connect ENOTSOCK|write EPIPE|read ECONNRESET/i.test(msg)
   }
 
-  /**
-   * Run an operation against a cached SSH client with one automatic retry
-   * on connection errors. The health check in getClientForProfile already
-   * covers sessions that the SSHConnection has marked as disconnected, but
-   * a TCP half-open connection can still pass that check and fail mid-stream.
-   * Evicting the cache and retrying once with a fresh session matches the
-   * "auto-reconnect when not connected" behaviour ssh_exec gets for free
-   * via the daemon's connectHostJson.
-   *
-   * 适用于所有走 getClientForProfile 的工具（upload/download/read_file/
-   * write_file/list_dir/exists/stat/grep/find/get_host_load），让它们在
-   * 半开 TCP 窗口（ssh2 keepalive 约 90s 才发现连接死）内也能立即自愈，
-   * 而不是反复把死 client 交回去导致一串失败。
-   */
+  // Only read-only operations may be replayed after losing the connection.
   async function withReconnect<T>(
     profileName: string | undefined,
     profileJson: string | undefined,
     profileFile: string | undefined,
     fn: (client: any, sessionKey?: string) => Promise<T>,
+    replay: "read" | "never" = "read",
   ): Promise<T> {
     let lastError: unknown
     for (let attempt = 0; attempt < 2; attempt++) {
-      const { client, hostId } = await getClientForProfile(profileName, profileJson, profileFile)
+      const entry = await getClientForProfile(profileName, profileJson, profileFile)
       try {
-        return await fn(client, hostId)
+        return await fn(entry.client, entry.hostId)
       } catch (err: unknown) {
         lastError = err
-        if (attempt === 0 && isConnectionError(err)) {
-          log("mcp", `Operation failed with connection error on attempt ${attempt + 1}, evicting cache and retrying: ${(err as Error).message}`)
-          await evictClientCache(profileName, profileJson, profileFile)
-          continue
+        if (isConnectionError(err)) {
+          await evictClientCache(entry)
+          if (replay === "never") {
+            throw new Error("Connection lost. Verify the destination before retrying. " + (err as Error).message)
+          }
+          if (attempt === 0) continue
         }
         throw err
       }
@@ -556,19 +518,25 @@ async function main() {
     name: string,
     fn: (args: Args) => Promise<Ret>,
   ) => {
-    return async (args: Args): Promise<Ret> => {
+    return async (args: Args) => {
       try {
         return await fn(args)
       } catch (e) {
-        const err = e as Error
+        const err = e instanceof Error ? e : new Error(String(e))
         const detail = (err.stack ?? err.message).split("\n").slice(0, 4).join("\n")
         log("mcp", `Tool ${name} threw: ${err.message}\n${detail}`)
-	        return {
-	          content: [{
-	            type: "text" as const,
-	            text: jsonText(mcpErrorEnvelope("error", err.message, [`Tool ${name} failed. Inspect the error before retrying or changing parameters.`])),
-	          }],
-	        } as Ret
+        const taskId = "taskId" in err && typeof err.taskId === "string" ? err.taskId : undefined
+        const error = taskId
+          ? { ...mcpErrorEnvelope("error", err.message, ["Do not rerun. Check this taskId with ssh_exec_status."]),
+              data: { taskId, status: "unknown" } }
+          : mcpErrorEnvelope("error", err.message, [`${name} failed. Check the outcome before retrying.`])
+        return {
+          isError: true,
+          content: [{
+            type: "text" as const,
+            text: jsonText(error),
+          }],
+        }
       }
     }
   }
@@ -581,17 +549,14 @@ async function main() {
     void (async () => {
       console.error(`[ssh-mcp] Fatal error: ${err.message}`)
       log("mcp", "Fatal error: " + err.message)
-      try {
-        await daemonClient.abortActiveTasks(`MCP server fatal error: ${err.message}`)
-      } catch (abortErr: any) {
-        log("mcp", "Failed to abort daemon tasks after fatal error: " + abortErr.message)
-      }
+      // The daemon outlives this stdio client. A broken pipe must never
+      // cancel submitted work, including other clients' independent jobs.
+      daemonClient.disconnect()
       try {
         await gw.disconnectAll()
       } catch (disconnectErr: any) {
         log("mcp", "Failed to disconnect MCP SSH sessions after fatal error: " + disconnectErr.message)
       }
-      daemonClient.disconnect()
       process.exit(1)
     })()
   }
@@ -612,6 +577,7 @@ async function main() {
     force?: boolean
     timeout?: number
     background?: boolean
+    submitOnly?: boolean
     profile_name?: string
     profile_json?: string
     profile_file?: string
@@ -653,7 +619,10 @@ async function main() {
       background: params.background,
     })
 
-    const resp = await daemonClient.schedule(scheduleReq as unknown as Record<string, unknown>)
+    const request = scheduleReq as unknown as Record<string, unknown>
+    const resp = params.submitOnly
+      ? await daemonClient.submitSchedule(request)
+      : await daemonClient.schedule(request)
     if (!resp.ok) {
       throw new Error(`Schedule failed: ${(resp as any).error}`)
     }
@@ -734,23 +703,11 @@ async function main() {
     version: buildInfo.version,
   })
 
-  function commandRegistryGuidance(extra: string[] = []): string[] {
-    return [
-      "Before running a remembered project command, call ssh_command_list or ssh_command_get instead of relying on conversation memory.",
-      "When you discover a reusable project command, store it with ssh_command_register so future agents can find it.",
-      "If a saved command changes, use ssh_command_update; if it is obsolete, use ssh_command_delete.",
-      "For long project commands, prefer ssh_command_run with run_mode=managed so logs stay scheduler-managed and you get a taskId.",
-      "Registry changes are persisted with a cross-process file lock, but avoid racing repeated writes to the same project + name.",
-      "Managed command runs use the shared VM scheduler; do not bypass queueing unless you are sure the work is independent.",
-      ...extra,
-    ]
-  }
-
   function commandRegistryResponse(data: unknown, extraGuidance: string[] = []) {
     return {
       content: [{
         type: "text" as const,
-        text: jsonText(mcpEnvelope("command_result", data, commandRegistryGuidance(extraGuidance))),
+        text: jsonText(mcpEnvelope("command_result", data, extraGuidance)),
       }],
     }
   }
@@ -764,7 +721,7 @@ async function main() {
   // --- Project command registry ---
   server.tool(
     "ssh_command_list",
-    "List saved project command recipes. Use this before running remembered commands; commands are keyed by project + name.",
+    "List saved recipes before reusing a project command.",
     {
       project: z.string().optional().describe("Project name to filter by"),
     },
@@ -780,7 +737,7 @@ async function main() {
 
   server.tool(
     "ssh_command_get",
-    "Get one saved project command recipe by project + name. After reading it, you may run it yourself with ssh_exec/ssh_schedule/ssh_exec_background or use ssh_command_run.",
+    "Get one saved command by project and name.",
     {
       project: z.string().describe("Project name"),
       name: z.string().describe("Command recipe name"),
@@ -800,7 +757,7 @@ async function main() {
 
   server.tool(
     "ssh_command_register",
-    "Create or replace a saved project command recipe. Use this whenever you discover a reusable project command so future AI agents do not rely on memory.",
+    "Save or replace a project command recipe.",
     {
       project: z.string().describe("Project name, e.g. repository or service name"),
       name: z.string().describe("Stable command recipe name within the project"),
@@ -819,7 +776,7 @@ async function main() {
 
   server.tool(
     "ssh_command_update",
-    "Patch an existing saved project command recipe. Use this when cwd, command text, description, or execution mode changes.",
+    "Update an existing command recipe.",
     {
       project: z.string().describe("Project name"),
       name: z.string().describe("Command recipe name"),
@@ -860,11 +817,11 @@ async function main() {
 
   server.tool(
     "ssh_command_run",
-    "Run or look up a saved project command recipe. Default run_mode=managed submits it through ssh-tool so taskId/logs are managed; run_mode=lookup only returns the recipe so the AI can execute it manually.",
+    "Run a saved command through the scheduler, or use lookup to inspect it.",
     {
       project: z.string().describe("Project name"),
       name: z.string().describe("Command recipe name"),
-      run_mode: z.enum(["managed", "lookup"]).optional().describe("managed (default) submits via scheduler/background/exec metadata; lookup only returns the command recipe"),
+      run_mode: z.enum(["managed", "lookup"]).optional().describe("managed submits (default), lookup only reads."),
       execution_mode: z.enum(["exec", "schedule", "background"]).optional().describe("Override the saved execution mode for this run"),
       reason: z.string().optional().describe("Why you are running this saved command"),
       urgency: z.enum(["low", "normal", "high", "urgent"]).optional().describe("Urgency"),
@@ -901,6 +858,7 @@ async function main() {
         force: params.force,
         timeout: params.timeout,
         background: executionMode === "background",
+        submitOnly: executionMode === "schedule",
         profile_name: params.profile_name,
         profile_json: params.profile_json,
         profile_file: params.profile_file,
@@ -924,21 +882,21 @@ async function main() {
   // --- Remote execution ---
   server.tool(
     "ssh_exec",
-    "Execute a finite shell command on the remote server via the shared scheduler and wait for its result. Use this for quick inspections and commands expected to finish soon. Prefer ssh_exec_background for servers, watch mode, tail -f, log streams, and other long-running commands. Prefer ssh_schedule for heavy work you want to queue and revisit later. If action=queued or waitTimedOut=true, do not rerun; use taskId with ssh_wait_task/ssh_exec_status/ssh_queue_status.",
+    "Run a finite remote command. Use ssh_exec_background for services. If queued or waitTimedOut, do not rerun. Use ssh_wait_task with taskId.",
     {
       command: z.string().describe("Shell command to execute"),
       cwd: z.string().optional().describe("Working directory"),
-      timeout: z.number().optional().describe("Timeout in ms (default: 30000)"),
-      scheduler: z.enum(["auto", "bypass"]).optional().describe("Scheduler mode: auto (default, through scheduler) or bypass (skip queue, still registered)"),
+      timeout: z.number().optional().describe("Execution timeout (ms)"),
+      scheduler: z.enum(["auto", "bypass"]).optional().describe("auto by default. bypass skips queueing."),
       reason: z.string().optional().describe("Why you are running this command (for other AI agents to see)"),
 	      intent: z.enum(["inspect", "search", "test", "build", "install", "server", "deploy", "migration", "cleanup", "custom"]).optional().describe("Command intent"),
 	      cost: z.enum(["tiny", "small", "medium", "large", "exclusive"]).optional().describe("Estimated cost"),
       urgency: z.enum(["low", "normal", "high", "urgent"]).optional().describe("Urgency level"),
-      if_busy: z.enum(["run_anyway", "wait", "queue", "fail"]).optional().describe("When host is busy: queue (default for heavy), wait, fail, or run_anyway to bypass serial queue -- only use run_anyway when tasks are truly independent"),
+      if_busy: z.enum(["run_anyway", "wait", "queue", "fail"]).optional().describe("Use run_anyway only for independent tasks."),
       force: z.boolean().optional().describe("Force execution of risky commands"),
-      profile_name: z.string().optional().describe("Name or alias of the SSH profile to use"),
-      profile_json: z.string().optional().describe("JSON string of SSH profile (alternative to profile_name)"),
-      profile_file: z.string().optional().describe("Path to a JSON file containing SSH profile (alternative to profile_name/profile_json)"),
+      profile_name: z.string().optional().describe("Profile name or alias"),
+      profile_json: z.string().optional().describe("Inline profile JSON"),
+      profile_file: z.string().optional().describe("Local profile JSON path"),
     },
     wrapTool("ssh_exec", async (params) => {
       const decision = await scheduleCommand({
@@ -968,20 +926,21 @@ async function main() {
   // --- File operations ---
   server.tool(
     "ssh_read_file",
-    "Read a remote text file through the structured file API. Prefer this over ssh_exec cat/sed/head for normal text reads; it returns metadata, line-numbered content, truncation flags, and binary detection. Use ssh_download for binary or full lossless file transfer.",
+    "Read numbered remote text lines. Page with offset/limit. For binary or exact copies use ssh_download.",
     {
       path: z.string().describe("File path on remote server"),
       offset: z.number().optional().describe("Start line (0-based)"),
       limit: z.number().optional().describe("Max lines to read"),
-      profile_name: z.string().optional().describe("Name or alias of the SSH profile to use"),
-      profile_json: z.string().optional().describe("JSON string of SSH profile"),
-      profile_file: z.string().optional().describe("Path to a JSON file containing SSH profile"),
+      profile_name: z.string().optional().describe("Profile name or alias"),
+      profile_json: z.string().optional().describe("Inline profile JSON"),
+      profile_file: z.string().optional().describe("Local profile JSON path"),
     },
     wrapTool("ssh_read_file", async ({ path, offset, limit, profile_name, profile_json, profile_file }) => {
       assertPathAllowed(path)
       const result = await withReconnect(profile_name, profile_json, profile_file, async (client) => {
         await assertRemotePathAllowedWithSymlinkCheck(client, path, policy ?? undefined)
-        return handleMcpReadFile({ client, remoteExec, path, offset, limit })
+        const pageSize = limit ?? (process.env.SSH_TOOL_MCP_RESPONSE === "compact" ? 200 : undefined)
+        return handleMcpReadFile({ client, remoteExec, path, offset, limit: pageSize })
       })
       return { content: [{ type: "text" as const, text: jsonText(result) }] }
     },
@@ -989,14 +948,14 @@ async function main() {
 
   server.tool(
     "ssh_write_file",
-    "Write text content to a remote file through the structured file API. Prefer this over ssh_exec with echo/cat/base64 for normal text writes; it creates parent directories and returns structured file metadata. Use ssh_upload for large, binary, or exact local-file transfer.",
+    "Write remote text, creating parent directories. Use ssh_upload for binary, large or exact copies.",
     {
       path: z.string().describe("File path on remote server"),
       content: z.string().describe("Content to write"),
       mode: z.string().optional().describe("File permissions (octal string, e.g. '644')"),
-      profile_name: z.string().optional().describe("Name or alias of the SSH profile to use"),
-      profile_json: z.string().optional().describe("JSON string of SSH profile"),
-      profile_file: z.string().optional().describe("Path to a JSON file containing SSH profile"),
+      profile_name: z.string().optional().describe("Profile name or alias"),
+      profile_json: z.string().optional().describe("Inline profile JSON"),
+      profile_file: z.string().optional().describe("Local profile JSON path"),
     },
     wrapTool("ssh_write_file", async ({ path, content, mode, profile_name, profile_json, profile_file }) => {
       assertWriteAllowed("write file")
@@ -1007,9 +966,10 @@ async function main() {
           await writeRemoteFileViaSftp(client, path, content, mode)
           return { ok: true as const }
         } catch (e) {
+          if (isConnectionError(e)) throw e
           return { ok: false as const, stderr: (e as Error).message }
         }
-      })
+      }, "never")
       if (!outcome.ok) {
         return { content: [{ type: "text" as const, text: jsonText(mcpErrorEnvelope("file_result", `Error writing file: ${outcome.stderr}`)) }] }
       }
@@ -1023,9 +983,9 @@ async function main() {
     {
       path: z.string().describe("Directory path"),
       show_hidden: z.boolean().optional().describe("Show hidden files"),
-      profile_name: z.string().optional().describe("Name or alias of the SSH profile to use"),
-      profile_json: z.string().optional().describe("JSON string of SSH profile"),
-      profile_file: z.string().optional().describe("Path to a JSON file containing SSH profile"),
+      profile_name: z.string().optional().describe("Profile name or alias"),
+      profile_json: z.string().optional().describe("Inline profile JSON"),
+      profile_file: z.string().optional().describe("Local profile JSON path"),
     },
     wrapTool("ssh_list_dir", async ({ path, show_hidden, profile_name, profile_json, profile_file }) => {
       assertPathAllowed(path)
@@ -1042,9 +1002,9 @@ async function main() {
     "Check if a file or directory exists on the remote server.",
     {
       path: z.string().describe("Path to check"),
-      profile_name: z.string().optional().describe("Name or alias of the SSH profile to use"),
-      profile_json: z.string().optional().describe("JSON string of SSH profile"),
-      profile_file: z.string().optional().describe("Path to a JSON file containing SSH profile"),
+      profile_name: z.string().optional().describe("Profile name or alias"),
+      profile_json: z.string().optional().describe("Inline profile JSON"),
+      profile_file: z.string().optional().describe("Local profile JSON path"),
     },
     wrapTool("ssh_exists", async ({ path, profile_name, profile_json, profile_file }) => {
       assertPathAllowed(path)
@@ -1062,9 +1022,9 @@ async function main() {
     "Get file/directory stats (size, permissions, timestamps) on the remote server.",
     {
       path: z.string().describe("Path to stat"),
-      profile_name: z.string().optional().describe("Name or alias of the SSH profile to use"),
-      profile_json: z.string().optional().describe("JSON string of SSH profile"),
-      profile_file: z.string().optional().describe("Path to a JSON file containing SSH profile"),
+      profile_name: z.string().optional().describe("Profile name or alias"),
+      profile_json: z.string().optional().describe("Inline profile JSON"),
+      profile_file: z.string().optional().describe("Local profile JSON path"),
     },
     wrapTool("ssh_stat", async ({ path, profile_name, profile_json, profile_file }) => {
       assertPathAllowed(path)
@@ -1084,9 +1044,9 @@ async function main() {
       path: z.string().describe("Directory or file to search"),
       glob: z.string().optional().describe("File glob pattern to filter"),
       case_insensitive: z.boolean().optional().describe("Case insensitive search"),
-      profile_name: z.string().optional().describe("Name or alias of the SSH profile to use"),
-      profile_json: z.string().optional().describe("JSON string of SSH profile"),
-      profile_file: z.string().optional().describe("Path to a JSON file containing SSH profile"),
+      profile_name: z.string().optional().describe("Profile name or alias"),
+      profile_json: z.string().optional().describe("Inline profile JSON"),
+      profile_file: z.string().optional().describe("Local profile JSON path"),
     },
     wrapTool("ssh_grep", async ({ pattern, path, glob, case_insensitive, profile_name, profile_json, profile_file }) => {
       assertPathAllowed(path)
@@ -1106,9 +1066,9 @@ async function main() {
       name: z.string().optional().describe("Filename pattern (glob)"),
       type: z.enum(["f", "d", "l"]).optional().describe("File type: f=file, d=directory, l=symlink"),
       max_depth: z.number().optional().describe("Maximum search depth"),
-      profile_name: z.string().optional().describe("Name or alias of the SSH profile to use"),
-      profile_json: z.string().optional().describe("JSON string of SSH profile"),
-      profile_file: z.string().optional().describe("Path to a JSON file containing SSH profile"),
+      profile_name: z.string().optional().describe("Profile name or alias"),
+      profile_json: z.string().optional().describe("Inline profile JSON"),
+      profile_file: z.string().optional().describe("Local profile JSON path"),
     },
     wrapTool("ssh_find", async ({ path, name, type, max_depth, profile_name, profile_json, profile_file }) => {
       assertPathAllowed(path)
@@ -1123,20 +1083,20 @@ async function main() {
   // --- File transfer ---
   server.tool(
     "ssh_upload",
-    "Upload a local file or folder to the remote server using a binary-safe transfer path. Automatically detects file/folder type. For files, remote_path may be either a full destination file path or an existing/explicit directory path ending with '/'; directory targets use the local basename. Default overwrite strategy is overwrite. Do not use shell/base64 for file transfer unless explicitly requested.",
+    "Binary-safe file/folder upload. A directory target keeps the basename. Prefer this over shell/base64.",
     {
       local_path: z.string().describe("Local file/folder path to upload"),
-      remote_path: z.string().describe("Destination path on remote server. For file uploads, pass '/dir/name.ext' for an exact filename or '/dir/' to keep the local filename."),
+      remote_path: z.string().describe("Remote file path or directory ending in /."),
       compression_level: z.number().optional().describe("Compression level 1-9 (default: 6)"),
-      overwrite: z.enum(["skip", "overwrite", "rename", "backup"]).optional().describe("Non-interactive overwrite strategy (default: overwrite). Use rename or backup when preserving existing files."),
+      overwrite: z.enum(["skip", "overwrite", "rename", "backup"]).optional().describe("Default overwrite. Use backup or rename to preserve existing files."),
       skip_symlinks: z.boolean().optional().describe("Skip symbolic links (default: false)"),
-      line_ending: z.enum(["auto", "lf", "crlf", "binary"]).optional().describe("Optional text-only line ending conversion: auto (platform), lf (Unix), crlf (Windows), binary (no conversion). Omit for normal/binary transfers."),
-      encoding: z.enum(["auto", "utf8", "gbk", "latin1"]).optional().describe("Optional text-only file encoding conversion (target encoding). Omit for normal/binary transfers."),
-      source_encoding: z.enum(["auto", "utf8", "gbk", "latin1"]).optional().describe("Source file encoding for text-only conversion. For upload: local file encoding; for download: remote file encoding. Default auto=utf8. Set when the source is not utf-8 (e.g. remote gbk file) to avoid data corruption."),
+      line_ending: z.enum(["auto", "lf", "crlf", "binary"]).optional().describe("Text conversion only. Omit for binary."),
+      encoding: z.enum(["auto", "utf8", "gbk", "latin1"]).optional().describe("Target encoding for text conversion only."),
+      source_encoding: z.enum(["auto", "utf8", "gbk", "latin1"]).optional().describe("Text source encoding (auto assumes UTF-8)."),
       timeout: z.number().positive().optional().describe("Overall transfer deadline in milliseconds"),
-      profile_name: z.string().optional().describe("Name or alias of the SSH profile to use"),
-      profile_json: z.string().optional().describe("JSON string of SSH profile"),
-      profile_file: z.string().optional().describe("Path to a JSON file containing SSH profile"),
+      profile_name: z.string().optional().describe("Profile name or alias"),
+      profile_json: z.string().optional().describe("Inline profile JSON"),
+      profile_file: z.string().optional().describe("Local profile JSON path"),
     },
     wrapTool("ssh_upload", async ({ local_path, remote_path, compression_level, overwrite, skip_symlinks, line_ending, encoding, source_encoding, timeout, profile_name, profile_json, profile_file }) => {
       assertWriteAllowed("upload")
@@ -1154,7 +1114,7 @@ async function main() {
           sessionKey,
           timeout,
         })
-      })
+      }, "never")
       return {
         content: [{
           type: "text" as const,
@@ -1166,20 +1126,20 @@ async function main() {
 
   server.tool(
     "ssh_download",
-    "Download a remote file or folder to the local machine using a binary-safe transfer path. Automatically detects file/folder type. For files, local_path may be either a full destination file path or an existing/explicit directory path ending with the local path separator; directory targets use the remote basename. For folders, local_path is the destination parent/extract directory. Default overwrite strategy is overwrite. Do not use shell/base64 for file transfer unless explicitly requested.",
+    "Binary-safe download. A directory target keeps the basename. Folders extract under local_path. Prefer this over shell/base64.",
     {
       remote_path: z.string().describe("Remote file/folder path to download"),
       local_path: z.string().describe("Local destination path. For file downloads, pass an exact local file path or an existing directory to keep the remote filename; for folder downloads this is the extract directory."),
       compression_level: z.number().optional().describe("Compression level 1-9 (default: 6)"),
-      overwrite: z.enum(["skip", "overwrite", "rename", "backup"]).optional().describe("Non-interactive overwrite strategy (default: overwrite). Use rename or backup when preserving existing files."),
+      overwrite: z.enum(["skip", "overwrite", "rename", "backup"]).optional().describe("Default overwrite. Use backup or rename to preserve existing files."),
       skip_symlinks: z.boolean().optional().describe("Skip symbolic links (default: false)"),
-      line_ending: z.enum(["auto", "lf", "crlf", "binary"]).optional().describe("Optional text-only line ending conversion: auto (platform), lf (Unix), crlf (Windows), binary (no conversion). Omit for normal/binary transfers."),
-      encoding: z.enum(["auto", "utf8", "gbk", "latin1"]).optional().describe("Optional text-only file encoding conversion (target encoding). Omit for normal/binary transfers."),
-      source_encoding: z.enum(["auto", "utf8", "gbk", "latin1"]).optional().describe("Source file encoding for text-only conversion. For upload: local file encoding; for download: remote file encoding. Default auto=utf8. Set when the source is not utf-8 (e.g. remote gbk file) to avoid data corruption."),
+      line_ending: z.enum(["auto", "lf", "crlf", "binary"]).optional().describe("Text conversion only. Omit for binary."),
+      encoding: z.enum(["auto", "utf8", "gbk", "latin1"]).optional().describe("Target encoding for text conversion only."),
+      source_encoding: z.enum(["auto", "utf8", "gbk", "latin1"]).optional().describe("Text source encoding (auto assumes UTF-8)."),
       timeout: z.number().positive().optional().describe("Overall transfer deadline in milliseconds"),
-      profile_name: z.string().optional().describe("Name or alias of the SSH profile to use"),
-      profile_json: z.string().optional().describe("JSON string of SSH profile"),
-      profile_file: z.string().optional().describe("Path to a JSON file containing SSH profile"),
+      profile_name: z.string().optional().describe("Profile name or alias"),
+      profile_json: z.string().optional().describe("Inline profile JSON"),
+      profile_file: z.string().optional().describe("Local profile JSON path"),
     },
     wrapTool("ssh_download", async ({ remote_path, local_path, compression_level, overwrite, skip_symlinks, line_ending, encoding, source_encoding, timeout, profile_name, profile_json, profile_file }) => {
       assertPathAllowed(remote_path)
@@ -1196,7 +1156,7 @@ async function main() {
           sessionKey,
           timeout,
         })
-      })
+      }, "never")
       return {
         content: [{
           type: "text" as const,
@@ -1209,13 +1169,13 @@ async function main() {
   // --- Background execution ---
   server.tool(
     "ssh_exec_background",
-    "Start a long-running command in the background on the remote server and return a taskId immediately. Prefer this first for servers, watch mode, tail -f, log streams, long builds, migrations, and commands that should keep running while you continue other work. Use ssh_exec_status with the returned taskId; do not start duplicate background jobs if action=queued.",
+    "Start long jobs or services. Track taskId via ssh_exec_status. Never resubmit queued jobs.",
     {
       command: z.string().describe("Command to execute in background"),
       cwd: z.string().optional().describe("Working directory"),
-      profile_name: z.string().optional().describe("Name or alias of the SSH profile to use"),
-      profile_json: z.string().optional().describe("JSON string of SSH profile"),
-      profile_file: z.string().optional().describe("Path to a JSON file containing SSH profile"),
+      profile_name: z.string().optional().describe("Profile name or alias"),
+      profile_json: z.string().optional().describe("Inline profile JSON"),
+      profile_file: z.string().optional().describe("Local profile JSON path"),
     },
     wrapTool("ssh_exec_background", async ({ command, cwd, profile_name, profile_json, profile_file }) => {
       const decision = await scheduleCommand({
@@ -1233,10 +1193,10 @@ async function main() {
 
   server.tool(
     "ssh_exec_status",
-    "Get exact status and output for any scheduler taskId from ssh_exec, ssh_exec_background, ssh_schedule, or ssh_wait_task. Default mode returns a bounded tail plus stdoutPath/stderrPath metadata; use mode=full only when you truly need the full output inline.",
+    "Check a task. Use status for progress only, tail for diagnostics and full for complete available logs.",
     {
-      task_id: z.string().describe("Task ID from ssh_exec, ssh_exec_background, ssh_schedule, or ssh_wait_task"),
-      mode: z.enum(["tail", "full"]).optional().describe("Output mode: tail (default) or full"),
+      task_id: z.string().describe("Scheduler task ID"),
+      mode: z.enum(["tail", "full", "status"]).optional().describe("tail (default), full or status without output"),
     },
     wrapTool("ssh_exec_status", async ({ task_id, mode }) => {
       await daemonClient.ensureDaemon()
@@ -1245,6 +1205,12 @@ async function main() {
         return { content: [{ type: "text" as const, text: jsonText(mcpErrorEnvelope("task_status", (statusResp as any).error)) }] }
       }
 
+      if (mode === "status") {
+        const task = statusResp.data as ScheduledTask
+        const guidance = task.status === "completed" && !task.outputIncomplete ? [] : guidanceForTaskStatus(task)
+        return { content: [{ type: "text" as const, text: jsonText(mcpEnvelope("task_status",
+          { task: statusSummary(task), mode }, guidance), false) }] }
+      }
       const outputResp = await daemonClient.getTaskOutput(task_id, mode)
       if (!outputResp.ok) {
         return { content: [{ type: "text" as const, text: jsonText(mcpErrorEnvelope("task_status", (outputResp as any).error)) }] }
@@ -1262,7 +1228,7 @@ async function main() {
       return {
         content: [{
           type: "text" as const,
-          text: jsonText(mcpEnvelope("task_status", result, guidanceForTaskStatus(result.task, result.output))),
+          text: jsonText(mcpEnvelope("task_status", result, guidanceForTaskStatus(result.task, result.output)), undefined, mode === "full"),
         }],
       }
     },
@@ -1276,18 +1242,20 @@ async function main() {
     },
     wrapTool("ssh_exec_cancel", async ({ task_id }) => {
       await daemonClient.ensureDaemon()
-      const resp = await daemonClient.cancelTask(task_id)
+      const resp = await daemonClient.cancelTask(task_id, { id: MCP_AGENT_ID, clientType: "mcp" })
       if (!resp.ok) {
         return { content: [{ type: "text" as const, text: jsonText(mcpErrorEnvelope("cancel_result", (resp as any).error)) }] }
       }
-      const cancelled = (resp.data as any)?.cancelled
+      const { cancelled, persistenceError } = resp.data as { cancelled: boolean; persistenceError?: string }
       return {
         content: [{
           type: "text" as const,
           text: jsonText(mcpEnvelope(
             "cancel_result",
-            { taskId: task_id, cancelled },
-            cancelled
+            { taskId: task_id, cancelled, persistenceError },
+            persistenceError
+              ? ["Cancellation could not be confirmed on disk. Check the original taskId before submitting replacement work."]
+              : cancelled
               ? ["Task was cancelled. Check ssh_queue_status before starting replacement heavy work."]
               : ["Task was not cancelled. It may be missing, already finished, or the running process could not be cancelled; call ssh_exec_status for the same taskId when unsure."],
           )),
@@ -1329,11 +1297,11 @@ async function main() {
   // --- Host load monitoring ---
   server.tool(
     "ssh_get_host_load",
-    "Get current load information for a remote machine, including CPU load average, memory usage, process count, and scheduler state (running/queued/recent tasks).",
+    "Get remote CPU, memory, process count and scheduler state.",
     {
-      profile_name: z.string().optional().describe("Name or alias of the SSH profile to use"),
-      profile_json: z.string().optional().describe("JSON string of SSH profile"),
-      profile_file: z.string().optional().describe("Path to a JSON file containing SSH profile"),
+      profile_name: z.string().optional().describe("Profile name or alias"),
+      profile_json: z.string().optional().describe("Inline profile JSON"),
+      profile_file: z.string().optional().describe("Local profile JSON path"),
     },
     wrapTool("ssh_get_host_load", async ({ profile_name, profile_json, profile_file }) => {
       const profile = await getProfileForScheduler(profile_name, profile_json, profile_file)
@@ -1366,15 +1334,15 @@ async function main() {
   // --- Port forwarding ---
   server.tool(
     "ssh_local_forward",
-    "Start local port forwarding (like ssh -L). Maps a remote service to localhost. Useful for accessing remote databases, APIs, or web UIs that are only available on the internal network.",
+    "Forward a local port to a remote service (ssh -L).",
     {
       local_port: z.number().describe("Local port to listen on"),
       remote_host: z.string().describe("Remote host to connect to (e.g., 'db-server' or '127.0.0.1')"),
       remote_port: z.number().describe("Remote port to connect to"),
       local_addr: z.string().optional().describe("Local address to bind (default: 127.0.0.1)"),
-      profile_name: z.string().optional().describe("Name or alias of the SSH profile to use"),
-      profile_json: z.string().optional().describe("JSON string of SSH profile"),
-      profile_file: z.string().optional().describe("Path to a JSON file containing SSH profile"),
+      profile_name: z.string().optional().describe("Profile name or alias"),
+      profile_json: z.string().optional().describe("Inline profile JSON"),
+      profile_file: z.string().optional().describe("Local profile JSON path"),
     },
     wrapTool("ssh_local_forward", async ({ local_port, remote_host, remote_port, local_addr, profile_name, profile_json, profile_file }) => {
       const { forwardManager } = await getClientForProfile(profile_name, profile_json, profile_file)
@@ -1385,15 +1353,15 @@ async function main() {
 
   server.tool(
     "ssh_remote_forward",
-    "Start remote port forwarding (like ssh -R). Exposes a local service to the remote server. Useful for exposing local dev servers to remote machines.",
+    "Expose a local service on a remote port (ssh -R).",
     {
       remote_port: z.number().describe("Port to listen on remote server"),
       local_host: z.string().describe("Local host to forward to (e.g., '127.0.0.1')"),
       local_port: z.number().describe("Local port to forward to"),
       remote_addr: z.string().optional().describe("Remote address to bind (default: 127.0.0.1)"),
-      profile_name: z.string().optional().describe("Name or alias of the SSH profile to use"),
-      profile_json: z.string().optional().describe("JSON string of SSH profile"),
-      profile_file: z.string().optional().describe("Path to a JSON file containing SSH profile"),
+      profile_name: z.string().optional().describe("Profile name or alias"),
+      profile_json: z.string().optional().describe("Inline profile JSON"),
+      profile_file: z.string().optional().describe("Local profile JSON path"),
     },
     wrapTool("ssh_remote_forward", async ({ remote_port, local_host, local_port, remote_addr, profile_name, profile_json, profile_file }) => {
       const { forwardManager } = await getClientForProfile(profile_name, profile_json, profile_file)
@@ -1407,9 +1375,9 @@ async function main() {
     "Stop a port forward by its ID.",
     {
       forward_id: z.string().describe("Forward ID to stop"),
-      profile_name: z.string().optional().describe("Name or alias of the SSH profile to use"),
-      profile_json: z.string().optional().describe("JSON string of SSH profile"),
-      profile_file: z.string().optional().describe("Path to a JSON file containing SSH profile"),
+      profile_name: z.string().optional().describe("Profile name or alias"),
+      profile_json: z.string().optional().describe("Inline profile JSON"),
+      profile_file: z.string().optional().describe("Local profile JSON path"),
     },
     wrapTool("ssh_stop_forward", async ({ forward_id, profile_name, profile_json, profile_file }) => {
       const { forwardManager } = await getClientForProfile(profile_name, profile_json, profile_file)
@@ -1422,9 +1390,9 @@ async function main() {
     "ssh_list_forwards",
     "List all active port forwards.",
     {
-      profile_name: z.string().optional().describe("Name or alias of the SSH profile to use"),
-      profile_json: z.string().optional().describe("JSON string of SSH profile"),
-      profile_file: z.string().optional().describe("Path to a JSON file containing SSH profile"),
+      profile_name: z.string().optional().describe("Profile name or alias"),
+      profile_json: z.string().optional().describe("Inline profile JSON"),
+      profile_file: z.string().optional().describe("Local profile JSON path"),
     },
     wrapTool("ssh_list_forwards", async ({ profile_name, profile_json, profile_file }) => {
       const { forwardManager } = await getClientForProfile(profile_name, profile_json, profile_file)
@@ -1446,7 +1414,7 @@ async function main() {
 
   server.tool(
     "ssh_add_profile",
-    "Add a new SSH profile. This allows dynamic registration of SSH connections. The profile will be saved to disk.",
+    "Save an SSH profile to disk.",
     {
       name: z.string().describe("Profile name (display name)"),
       alias: z.string().optional().describe("Short alias for quick reference"),
@@ -1529,7 +1497,7 @@ async function main() {
   // --- Session management ---
   server.tool(
     "ssh_list_sessions",
-    "List all active SSH sessions managed by this MCP server. Shows session ID, name, status, hops, and idle time.",
+    "List this MCP server's active SSH sessions.",
     {},
     wrapTool("ssh_list_sessions", async () => {
       const sessions = gw.sessions.listSessions()
@@ -1549,7 +1517,7 @@ async function main() {
 
   server.tool(
     "ssh_disconnect",
-    "Disconnect a specific SSH session by its ID. Use ssh_list_sessions to find session IDs.",
+    "Disconnect a session from ssh_list_sessions.",
     {
       session_id: z.string().describe("Session ID to disconnect"),
     },
@@ -1565,12 +1533,12 @@ async function main() {
 
   server.tool(
     "ssh_cd",
-    "Set the default cwd for this AI session on the target host. Later ssh_exec/ssh_schedule calls use it when cwd is omitted. It does not affect other AI agents or shared SSH sessions.",
+    "Set this agent's default cwd on one host for subsequent commands.",
     {
       path: z.string().describe("Directory path to store as this AI session's default cwd"),
-      profile_name: z.string().optional().describe("Name or alias of the SSH profile to use"),
-      profile_json: z.string().optional().describe("JSON string of SSH profile"),
-      profile_file: z.string().optional().describe("Path to a JSON file containing SSH profile"),
+      profile_name: z.string().optional().describe("Profile name or alias"),
+      profile_json: z.string().optional().describe("Inline profile JSON"),
+      profile_file: z.string().optional().describe("Local profile JSON path"),
     },
     wrapTool("ssh_cd", async ({ path, profile_name, profile_json, profile_file }) => {
       assertPathAllowed(path)
@@ -1615,9 +1583,9 @@ async function main() {
     "ssh_get_cwd",
     "Show the default cwd for this AI session on the target host.",
     {
-      profile_name: z.string().optional().describe("Name or alias of the SSH profile to use"),
-      profile_json: z.string().optional().describe("JSON string of SSH profile"),
-      profile_file: z.string().optional().describe("Path to a JSON file containing SSH profile"),
+      profile_name: z.string().optional().describe("Profile name or alias"),
+      profile_json: z.string().optional().describe("Inline profile JSON"),
+      profile_file: z.string().optional().describe("Local profile JSON path"),
     },
     wrapTool("ssh_get_cwd", async ({ profile_name, profile_json, profile_file }) => {
       const profile = await getProfileForScheduler(profile_name, profile_json, profile_file)
@@ -1660,7 +1628,7 @@ async function main() {
   // --- Scheduler tools ---
   server.tool(
     "ssh_schedule",
-    "Submit work to the shared VM scheduler and return quickly with a taskId/queue decision. Prefer this over ssh_exec for heavy tests, builds, installs, scripts, deploys, migrations, or any task you can revisit later. If queued, keep the taskId and do useful independent work; later call ssh_wait_task, ssh_exec_status, or ssh_queue_status. Use if_busy=run_anyway only for truly independent work.",
+    "Submit work and return a taskId once accepted. Use ssh_wait_task to get the result. Do not resubmit accepted work.",
     {
       command: z.string().describe("Command to execute"),
       cwd: z.string().optional().describe("Working directory"),
@@ -1668,7 +1636,7 @@ async function main() {
 	      intent: z.enum(["inspect", "search", "test", "build", "install", "server", "deploy", "migration", "cleanup", "custom"]).optional().describe("Command intent"),
 	      cost: z.enum(["tiny", "small", "medium", "large", "exclusive"]).optional().describe("Estimated cost"),
       urgency: z.enum(["low", "normal", "high", "urgent"]).optional().describe("Urgency"),
-      if_busy: z.enum(["run_anyway", "wait", "queue", "fail"]).optional().describe("When host is busy: queue (default for heavy), wait, fail, or run_anyway to bypass serial queue -- only use run_anyway when tasks are truly independent"),
+      if_busy: z.enum(["run_anyway", "wait", "queue", "fail"]).optional().describe("Use run_anyway only for independent tasks."),
       force: z.boolean().optional().describe("Force risky commands"),
       timeout: z.number().optional().describe("Timeout in ms"),
       profile_name: z.string().optional().describe("Profile name"),
@@ -1680,6 +1648,7 @@ async function main() {
         command: params.command,
         cwd: params.cwd,
         scheduler: "auto",
+        submitOnly: true,
         reason: params.reason,
         intent: params.intent as TaskIntent | undefined,
         cost: params.cost as TaskCost | undefined,
@@ -1699,7 +1668,7 @@ async function main() {
 
   server.tool(
     "ssh_queue_status",
-    "Show running tasks, queued tasks, locks, recent completions, and this AI session's virtual cwd on the shared VM. Use this before starting heavy work when unsure whether the VM is busy.",
+    "Check running, queued and recent jobs, locks and virtual cwd before heavy work.",
     {
       host_id: z.string().optional().describe("Filter by host ID"),
       limit: z.number().optional().describe("Max results (default 20)"),
@@ -1797,16 +1766,10 @@ async function main() {
     try {
       const sessions = gw.listSessions()
       for (const s of sessions) {
-        if (s.status !== "connected") {
-          // 找到对应的 cache 条目，先停 forwardManager 释放本地端口
-          for (const [, cached] of clientCache.entries()) {
-            if (cached.sessionId === s.id) {
-              try { await cached.forwardManager.stopAll() } catch { /* best-effort */ }
-              clientCache.delete([...clientCache.entries()].find(([, c]) => c.sessionId === s.id)?.[0] ?? "")
-              break
-            }
-          }
-          try { await gw.disconnect(s.id) } catch { /* best-effort */ }
+        if (s.status === "disconnected" || s.status === "error" || s.status === "closed") {
+          const cached = [...clientCache.values()].find(entry => entry.sessionId === s.id)
+          if (cached) await evictClientCache(cached)
+          else { try { await gw.disconnect(s.id) } catch { /* best effort */ } }
           log("mcp", `Idle sweeper cleaned up disconnected session ${s.id.slice(0, 8)} (status: ${s.status})`)
         }
       }

@@ -27,7 +27,7 @@ import { join } from "path"
 describe("DaemonClient P2-6: connect/disconnect race", () => {
   it("rejects in-flight connect() when disconnect() is called", async () => {
     // Use a fresh temp dir for a non-existent socket path.
-    const tmp = mkdtempSync(join(tmpdir(), "daemon-client-race-"))
+    const tmp = mkdtempSync(join(tmpdir(), "dcr-"))
     const pipePath = join(tmp, "no-such-daemon.sock")
     const client = new DaemonClient(pipePath)
 
@@ -58,7 +58,7 @@ describe("DaemonClient P2-6: connect/disconnect race", () => {
   it("subsequent connect() after disconnect() works fresh", async () => {
     // After the race, internal state should be clean. A second disconnect
     // (or connect attempt) shouldn't throw or hang.
-    const tmp = mkdtempSync(join(tmpdir(), "daemon-client-race-2-"))
+    const tmp = mkdtempSync(join(tmpdir(), "dcr2-"))
     const pipePath = join(tmp, "still-no-daemon.sock")
     const client = new DaemonClient(pipePath)
 

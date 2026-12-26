@@ -190,7 +190,7 @@ ssh-tool/
 }
 ```
 
-AI 优先读 `ok`、`kind`、`data`、`agentGuidance`。`ssh_exec` / `ssh_schedule` 为兼容旧提示词，仍会把 `action`、`taskId`、`result` 等调度字段保留在顶层。
+AI 读取 `ok`、`kind`、`data`、`agentGuidance`。调度结果用 `data.action`、`data.taskId`、`data.result`，服务进程设置 `SSH_TOOL_MCP_RESPONSE=compact` 后会省略重复顶层字段。只查进度时用 `ssh_exec_status` 的 `mode=status`，诊断用 `tail`，确需全文再用 `full`。等待时优先用 `ssh_wait_task`，超时保留原任务号，不重派。
 
 ---
 

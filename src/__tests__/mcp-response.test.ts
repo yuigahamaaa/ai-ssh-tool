@@ -8,6 +8,9 @@ import {
   makeCwdState,
   mcpEnvelope,
   scheduleDecisionEnvelope,
+  jsonText,
+  statusSummary,
+  mcpErrorEnvelope,
 } from "../mcp-response.js"
 import type { ScheduleDecision, ScheduledTask, TaskOutputResult } from "../scheduler/types.js"
 
@@ -61,6 +64,80 @@ function output(overrides: Partial<TaskOutputResult> = {}): TaskOutputResult {
 }
 
 describe("MCP response envelopes", () => {
+  it("warns against replay when a scheduled task has an unknown outcome", () => {
+    const d = scheduleDecisionEnvelope({ action: "run_now", taskId: "pending", status: "unknown", reason: "wait failed" })
+    assert.match(jsonText(d, true), /Do not rerun/)
+    assert.equal(JSON.parse(jsonText(d, true)).data.taskId, "pending")
+  })
+
+  it("bounds only compact previews on UTF-8 boundaries and preserves explicit full logs", () => {
+    const stdout = "测🙂".repeat(2000) + "END"
+    const o = output({ stdout, stdoutBytes: Buffer.byteLength(stdout), stderr: "failure" })
+    const e = mcpEnvelope("task_status", { task: task({ status: "failed" }), output: o })
+    const compact = JSON.parse(jsonText(e, true))
+    assert.ok(Buffer.byteLength(compact.data.output.stdout) <= 6144)
+    assert.ok(compact.data.output.stdout.endsWith("END"))
+    assert.doesNotMatch(compact.data.output.stdout, /�/)
+    assert.equal(compact.data.output.stderr, "failure")
+    assert.equal(compact.data.output.stdoutTruncated, true)
+    assert.equal(compact.data.output.stdoutFileTruncated, false)
+    assert.equal(compact.data.output.stdoutBytes, Buffer.byteLength(stdout))
+    assert.equal(compact.data.output.stdoutPath, o.stdoutPath)
+    assert.match(compact.agentGuidance.join(" "), /mode=full/)
+    assert.deepEqual(JSON.parse(jsonText(e, true, true)).data.output, o)
+    assert.deepEqual(JSON.parse(jsonText(e, false)), e)
+    assert.deepEqual(e.agentGuidance, [])
+  })
+  it("minifies without changing legacy fields, and sends only one compact result", () => {
+    const result = { ...output({ stdout: "日志\n".repeat(800), stderr: "error detail", truncated: true }), code: 7 }
+    const e = scheduleDecisionEnvelope({ action: "run_now", taskId: "t", reason: "started", result })
+    const normal = jsonText(e, false)
+    const compact = jsonText(e, true)
+    assert.deepEqual(JSON.parse(normal), e)
+    assert.ok(!normal.includes("\n"))
+    assert.ok(compact.length < normal.length * 0.6)
+    assert.deepEqual(JSON.parse(compact), { ok: true, kind: e.kind, data: e.data, agentGuidance: e.agentGuidance })
+    assert.match(compact, /mode=full/)
+  })
+
+  it("preserves waiting and failure details without repeating output or the command", () => {
+    const t = task({ status: "failed", exitCode: 9, decisionReason: "exit 9", stdoutTail: "duplicate", stderrTail: "fallback" })
+    const o = output({ stderr: "diagnostic" })
+    const result = JSON.parse(jsonText(mcpEnvelope("task_status", { task: t, output: o }), true))
+    assert.deepEqual(result.data.output, o)
+    assert.equal(result.data.task.exitCode, 9)
+    assert.equal(result.data.task.decisionReason, "exit 9")
+    assert.ok(!("stdoutTail" in result.data.task))
+    assert.ok(!("command" in result.data.task))
+    const fallback = JSON.parse(jsonText(mcpEnvelope("wait_result", { task: t, waitTimedOut: false }), true))
+    assert.equal(fallback.data.task.stderrTail, "fallback")
+    assert.deepEqual(JSON.parse(jsonText(mcpErrorEnvelope("task_status", "unavailable"), true)), mcpErrorEnvelope("task_status", "unavailable"))
+    assert.equal(statusSummary(t).id, t.id)
+  })
+
+  it("keeps task handles, locks and retry guidance while removing queue log previews", () => {
+    const t = task({ stdoutTail: "large-output", command: "large-command" })
+    const queue = { running: [t], queued: [], recent: [], locks: [{ id: "lock" }], events: [{ data: { command: t.command } }] }
+    const summary = JSON.parse(jsonText(mcpEnvelope("queue_status", queue), true)).data
+    assert.equal(summary.running[0].id, t.id)
+    assert.deepEqual(summary.locks, queue.locks)
+    assert.equal(summary.eventsOmitted, 1)
+    assert.doesNotMatch(JSON.stringify(summary), /large-/)
+    const d = scheduleDecisionEnvelope({ action: "queued", reason: "busy", taskId: "pending", blockers: [t] })
+    assert.match(jsonText(d, true), /Do not immediately resubmit/)
+    assert.doesNotMatch(jsonText(d, true), /large-/)
+    assert.equal(d.blockers?.[0].stdoutTail, "large-output")
+  })
+
+  it("keeps unparsed records and file guidance, with only one copy of numbered text", () => {
+    const body = { content: "1\t中文", raw: "1\t中文", agentGuidance: ["partial"], truncated: true }
+    const text = jsonText(mcpEnvelope("file_result", body, body.agentGuidance), true)
+    assert.equal(text.split("中文").length, 2)
+    assert.deepEqual(JSON.parse(text).agentGuidance, ["partial"])
+    const mismatch = { matches: [{ line: 1 }], raw: "parsed\nunparsed\n", truncated: false }
+    assert.deepEqual(JSON.parse(jsonText(mcpEnvelope("file_result", mismatch), true)).data, mismatch)
+  })
+
   it("keeps schedule decision fields at the top level while adding a uniform envelope", () => {
     const decision: ScheduleDecision = {
       action: "queued",

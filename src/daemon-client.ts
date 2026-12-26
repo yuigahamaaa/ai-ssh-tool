@@ -4,6 +4,7 @@
 
 import { connect, type Socket } from "net"
 import { spawn } from "child_process"
+import { randomUUID } from "crypto"
 import { existsSync } from "fs"
 import { resolve, dirname } from "path"
 import { fileURLToPath } from "url"
@@ -229,7 +230,60 @@ export class DaemonClient {
   }
 
   async schedule(req: Record<string, unknown>): Promise<IPCResponse> {
-    return this.send(createRequest("schedule", req), 120000)
+    const timeoutMs = typeof req.timeoutMs === "number" && Number.isFinite(req.timeoutMs) && req.timeoutMs > 0
+      ? req.timeoutMs
+      : 120_000
+    const submitted = await this.submitSchedule(req)
+    if (!submitted.ok && submitted.error === "Unknown action: submitSchedule") {
+      // An explicit unknown-action response confirms the old daemon did
+      // not dispatch. A disconnect or timeout is ambiguous and never retried.
+      return this.sendScheduleRequest("schedule", req, timeoutMs + 5000, req.id as string)
+    }
+    if (!submitted.ok) return submitted
+    const decision = submitted.data as Record<string, unknown>
+    if (decision.action !== "run_now" || req.background) return submitted
+    const taskId = req.id as string
+    const waited = await this.sendScheduleRequest(
+      "waitTask", { taskId, timeoutMs, scheduleResult: true }, timeoutMs + 5000, taskId,
+    )
+    if (!waited.ok) {
+      return { ...submitted, data: { ...decision, status: "unknown", waitError: waited.error, reason: waited.error } }
+    }
+    const outcome = waited.data as Record<string, unknown>
+    return { ...submitted, data: { ...decision, ...outcome, reason: outcome.reason ?? decision.reason } }
+  }
+
+  async submitSchedule(req: Record<string, unknown>): Promise<IPCResponse> {
+    if (typeof req.id !== "string" || req.id.length === 0) {
+      req.id = `t_${randomUUID().slice(0, 10)}`
+    }
+    const taskId = req.id as string
+    const response = await this.sendScheduleRequest("submitSchedule", req, 5000, taskId)
+    if (response.ok) {
+      const decision = response.data as Record<string, unknown> | undefined
+      if (!decision || ((decision.action === "queued" || decision.action === "run_now") && decision.taskId !== taskId)) {
+        throw Object.assign(new Error(`Inconsistent schedule acknowledgment for taskId ${taskId}; query the original task ID.`), { taskId })
+      }
+    }
+    return response
+  }
+
+  private async sendScheduleRequest(
+    action: "submitSchedule" | "schedule" | "waitTask",
+    params: Record<string, unknown>,
+    timeoutMs: number,
+    taskId: string,
+  ): Promise<IPCResponse> {
+    try {
+      return await this.send(createRequest(action, params), timeoutMs)
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause)
+      throw Object.assign(new Error(
+        `${action} IPC failed for taskId ${taskId}: ${message}. ` +
+        `Verify with ssh_exec_status or ssh_wait_task before retrying. Do not replay the command.`,
+        { cause },
+      ), { taskId, code: /timed out/i.test(message) ? "IPC_TIMEOUT" : "IPC_UNKNOWN" })
+    }
   }
 
   async queueStatus(params: { agent?: { id: string; name?: string; clientType: string }; hostId?: string; limit?: number }): Promise<IPCResponse> {
@@ -245,8 +299,8 @@ export class DaemonClient {
     return this.send(createRequest("dequeueTask", { taskId, agent }))
   }
 
-  async cancelTask(taskId: string): Promise<IPCResponse> {
-    return this.send(createRequest("cancelTask", { taskId }))
+  async cancelTask(taskId: string, agent?: { id: string; name?: string; clientType: string }): Promise<IPCResponse> {
+    return this.send(createRequest("cancelTask", { taskId, agent }))
   }
 
   async getTaskOutput(taskId: string, mode?: "tail" | "full"): Promise<IPCResponse> {
@@ -259,10 +313,6 @@ export class DaemonClient {
 
   async cleanupOutputs(): Promise<IPCResponse> {
     return this.send(createRequest("cleanupOutputs", {}))
-  }
-
-  async abortActiveTasks(reason: string): Promise<IPCResponse> {
-    return this.send(createRequest("abortActiveTasks", { reason }))
   }
 
   async setCwd(agent: { id: string; name?: string; clientType: string }, host: { id: string; profileKey: string; targetHost: string; targetUser: string; displayName: string }, cwd: string, sessionId: string): Promise<IPCResponse> {

@@ -16,18 +16,26 @@
 
 import { describe, it, before, after } from "node:test"
 import assert from "node:assert/strict"
-import { existsSync, readFileSync, rmSync } from "fs"
+import { existsSync, readFileSync, rmSync, mkdtempSync } from "fs"
+import { tmpdir } from "os"
+import { join } from "path"
 
 describe("Logger P2-9: debounced writes", () => {
   let logger: typeof import("../logger.js")
+  const dir = mkdtempSync(join(tmpdir(), "ssh-log-debounce-"))
+  const previous = process.env.SSH_TOOL_LOG_DIR
 
   before(async () => {
+    process.env.SSH_TOOL_LOG_DIR = dir
     logger = await import("../logger.js")
   })
 
   after(() => {
     // Always flush whatever's in flight so the next test sees a clean file.
     logger.flushLogs()
+    if (previous === undefined) delete process.env.SSH_TOOL_LOG_DIR
+    else process.env.SSH_TOOL_LOG_DIR = previous
+    rmSync(dir, { recursive: true, force: true })
   })
 
   it("many log() calls in a single tick are eventually all on disk", () => {

@@ -203,7 +203,11 @@ If the VM is busy, the command may be queued:
 }
 ```
 
-Scheduler-related MCP tools return a uniform JSON envelope: `ok`, `kind`, `data`, and `agentGuidance`. `ssh_exec` and `ssh_schedule` also keep `action`, `taskId`, and `result` at the top level for backward compatibility.
+MCP replies use minified JSON. By default, scheduler replies keep both the standard envelope (`ok`, `kind`, `data`, `agentGuidance`) and legacy top-level decision fields.
+
+For low-token clients, set `SSH_TOOL_MCP_RESPONSE=compact` in the MCP server environment and read decisions from `data`. This removes duplicate top-level results, queue previews and redundant file text. Task IDs, exit codes, output paths, errors and truncation flags remain available. Keep the default for clients that depend on the aliases, raw file data, command previews or event history.
+
+Use `ssh_exec_status` with `{"task_id":"…","mode":"status"}` for progress without logs. Use `tail` (default) for diagnostics and `full` for available output within the IPC limit. Compact mode limits previews to the last 6 KiB per stream and marks truncation. Its default text read is 200 lines. Pass `offset` and `limit` to page through files. Prefer `ssh_wait_task` over polling. Never resubmit work solely because the wait timed out.
 
 #### 2. Cross-Agent Task Visibility
 
@@ -535,7 +539,8 @@ npm run test:performance
 
 ```bash
 node dist/cli/ssh-exec.js --debug --config server.json --command "ls"
-# Generates: logs/debug-192.168.1.100-ls-20260531-021557.log
+# Example under SSH_TOOL_LOG_DIR (defaults to logs/)
+# debug-192.168.1.100-1234-1-20260531-021557.log
 ```
 
 | Log Keyword | Issue | Fix |
@@ -768,7 +773,11 @@ profile 级策略会作为各跳默认值，单跳字段优先；`"yes"` 要求�
 }
 ```
 
-调度相关 MCP 工具统一返回 JSON envelope：`ok`、`kind`、`data`、`agentGuidance`。`ssh_exec` / `ssh_schedule` 为兼容旧提示词，仍会把 `action`、`taskId`、`result` 保留在顶层。
+MCP 默认返回无缩进 JSON。调度结果包含 `ok`、`kind`、`data`、`agentGuidance`，并保留旧客户端依赖的顶层字段。
+
+客户端已从 `data` 读取调度结果时，可在 MCP 服务进程环境中设置 `SSH_TOOL_MCP_RESPONSE=compact`。精简模式去掉重复的顶层结果、任务日志副本、队列预览和重复文件正文。依赖原始文件字段、任务命令预览或事件明细的客户端应使用默认模式。取消环境变量并重启该 MCP 进程即可恢复默认行为。
+
+只查进度可调用 `ssh_exec_status` 并传 `{"task_id":"…","mode":"status"}`。诊断用默认 `tail`。精简模式对命令输出和错误输出分别预览最后 6 KiB，截断时有标记。确需完整可用输出时用 `full`，仍受 IPC 和文件留存限制。精简模式默认读 200 行文本，可传 `offset` 和 `limit` 分页。优先使用 `ssh_wait_task`，等待超时后用原任务号继续查询。
 
 #### 2. 跨 Agent 任务可见性
 
@@ -1095,7 +1104,8 @@ npm run test:performance
 
 ```bash
 node dist/cli/ssh-exec.js --debug --config server.json --command "ls"
-# 生成日志: logs/debug-192.168.1.100-ls-20260531-021557.log
+# 日志目录由 SSH_TOOL_LOG_DIR 指定，默认 logs/
+# 示例 debug-192.168.1.100-1234-1-20260531-021557.log
 ```
 
 | 日志关键字 | 问题 | 处理 |

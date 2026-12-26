@@ -12,7 +12,7 @@ import {
   unlinkSync,
 } from "fs"
 import { join, relative, resolve } from "path"
-import type { TaskOutputFiles, TaskOutputResult } from "./types.js"
+import type { IncompleteOutput, TaskOutputFiles, TaskOutputResult } from "./types.js"
 import { getSchedulerOutputsDir } from "../paths.js"
 import { log } from "../logger.js"
 
@@ -24,6 +24,7 @@ const DEFAULT_MAX_TOTAL_BYTES = 512 * 1024 * 1024
 const DEFAULT_KEEP_RECENT_TASKS = 200
 
 export interface OutputEntry {
+  outputIncomplete?: IncompleteOutput
   /** Last OUTPUT_TAIL_LIMIT bytes of stdout, used for fast tail queries. */
   stdoutTail: Buffer
   /** Last OUTPUT_TAIL_LIMIT bytes of stderr. */
@@ -154,9 +155,10 @@ export class OutputStore {
     if (!p) return
     this.pending.delete(taskId)
     if (p.flushTimer) { clearTimeout(p.flushTimer); p.flushTimer = null }
-    const paths = this.getPaths(taskId)
-    this.flushQueue(paths.stdout, p.stdoutQueue)
-    this.flushQueue(paths.stderr, p.stderrQueue)
+    const entry = this.inMemory.get(taskId)
+    if (!entry) return
+    this.flushQueue(taskId, entry, "stdout", p.stdoutQueue)
+    this.flushQueue(taskId, entry, "stderr", p.stderrQueue)
   }
 
   /** Persist all pending output (call from shutdown/cleanup paths). */
@@ -171,18 +173,32 @@ export class OutputStore {
    * 'a' mode so the first write also creates the file (matching the previous
    * lazy-create behaviour); a full file silently drops further bytes.
    */
-  private flushQueue(path: string, queue: string[]): void {
+  private flushQueue(taskId: string, entry: OutputEntry, stream: "stdout" | "stderr", queue: string[]): void {
     if (queue.length === 0) return
-    const buf = Buffer.concat(queue.map((d) => Buffer.from(d, "utf8")))
-    const cap = this.maxOutputFileSize
-    const existing = existsSync(path) ? statSync(path).size : 0
-    const remaining = cap - existing
-    if (remaining <= 0) return
+    const path = stream === "stdout" ? entry.stdoutPath : entry.stderrPath
     try {
+      const existing = lstatSync(path, { throwIfNoEntry: false })
+      if (existing && !existing.isFile()) {
+        throw Object.assign(new Error("Output path is not a regular file"), { code: existing.isDirectory() ? "EISDIR" : "EINVAL" })
+      }
+      const remaining = this.maxOutputFileSize - (existing?.size ?? 0)
+      if (remaining <= 0) return
+      const buf = Buffer.concat(queue.map(data => Buffer.from(data, "utf8")))
       appendFileSync(path, buf.subarray(0, remaining), { mode: 0o600 })
     } catch (err) {
-      log("scheduler", `Output flush failed for ${path}: ${(err as Error).message}`)
+      entry.outputIncomplete ??= {}
+      entry.outputIncomplete[stream] = true
+      if (stream === "stdout") entry.stdoutFileTruncated = true
+      else entry.stderrFileTruncated = true
+      const code = (err as NodeJS.ErrnoException).code
+      log("scheduler", "Output flush failed", {
+        taskId, stream, errno: typeof code === "string" && /^E[A-Z0-9]+$/.test(code) ? code : "UNKNOWN",
+      })
     }
+  }
+
+  getIncomplete(taskId: string): IncompleteOutput | undefined {
+    return this.inMemory.get(taskId)?.outputIncomplete
   }
 
   /** Queue data and arm the coalescing timer for this task. */
@@ -216,6 +232,8 @@ export class OutputStore {
   }
 
   getOutput(taskId: string, mode: "tail" | "full" = "tail", returnLimit = DEFAULT_OUTPUT_RETURN_LIMIT): TaskOutputResult {
+    // A full read includes coalesced bytes and any loss detected flushing them.
+    if (mode === "full") this.flush(taskId)
     const entry = this.get(taskId)
     const paths = this.getPaths(taskId)
     // Use the in-memory entry's byte counters when available to avoid
@@ -226,10 +244,6 @@ export class OutputStore {
     const stdoutFileTruncated = (entry?.stdoutFileTruncated ?? false) || (stdoutBytes > this.maxOutputFileSize)
     const stderrFileTruncated = (entry?.stderrFileTruncated ?? false) || (stderrBytes > this.maxOutputFileSize)
 
-    if (mode === "full") {
-      // A full read must include bytes still sitting in the coalescing queue.
-      this.flush(taskId)
-    }
     let stdout = mode === "full"
       ? this.getFullStdout(taskId)
       : (entry ? bufferToString(entry.stdoutTail) : this.readFileTail(paths.stdout, returnLimit))
@@ -249,6 +263,7 @@ export class OutputStore {
     }
 
     return {
+      ...(entry?.outputIncomplete && { outputIncomplete: entry.outputIncomplete }),
       stdout,
       stderr,
       stdoutBytes,

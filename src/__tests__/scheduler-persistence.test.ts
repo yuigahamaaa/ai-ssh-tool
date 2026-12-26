@@ -53,17 +53,16 @@ describe("PersistenceStore", () => {
     assert.ok(!existsSync(taskPath + ".tmp"))
   })
 
-  it("restores queued tasks", () => {
-    store.saveTask(makeTask({ id: "t_q1", status: "queued" }))
+  it("restores only durably accepted queued tasks", () => {
+    store.saveTask(makeTask({ id: "t_q1", status: "queued", durableQueue: true, requestIdentity: "request1" }))
     store.saveTask(makeTask({ id: "t_q2", status: "queued" }))
 
     const fresh = new PersistenceStore(tmpDir)
     const { queued, stale } = fresh.restore()
 
-    assert.equal(queued.length, 2)
-    assert.equal(stale.length, 0)
-    assert.ok(queued.some(t => t.id === "t_q1"))
-    assert.ok(queued.some(t => t.id === "t_q2"))
+    assert.deepEqual(queued.map(t => t.id), ["t_q1"])
+    assert.deepEqual(stale.map(t => t.id), ["t_q2"])
+    assert.equal(fresh.loadTask("t_q2")?.status, "queued")
   })
 
   it("restores running tasks as stale", () => {

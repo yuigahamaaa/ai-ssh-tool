@@ -1,7 +1,13 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, unlinkSync, renameSync } from "fs"
-import { join } from "path"
+import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, unlinkSync, renameSync, openSync, fsyncSync, closeSync } from "fs"
+import { dirname, join } from "path"
 import type { ScheduledTask, ScheduledTaskStatus, VirtualCwdState } from "./types.js"
 import { getSchedulerDir, getSchedulerTasksDir, getSchedulerStateDir, ensureDir } from "../paths.js"
+
+const SAFE_TASK_ID = /^[A-Za-z0-9_-]+$/
+
+export function isSafeTaskId(taskId: string): boolean {
+  return typeof taskId === "string" && SAFE_TASK_ID.test(taskId)
+}
 
 function getBaseDir(): string {
   return getSchedulerDir()
@@ -19,11 +25,39 @@ function getStateDir(): string {
   return dir
 }
 
-function atomicWrite(filePath: string, data: string): void {
+export class TaskCommitUncertainError extends Error {
+  constructor(cause: unknown) {
+    super("Task record was renamed, but directory synchronization failed", { cause })
+  }
+}
+
+function syncPath(path: string): void {
+  const fd = openSync(path, "r")
+  try {
+    fsyncSync(fd)
+  } finally {
+    closeSync(fd)
+  }
+}
+
+function atomicWrite(filePath: string, data: string, durable = false): void {
   const tempPath = `${filePath}.tmp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
   try {
     writeFileSync(tempPath, data, { mode: 0o600 })
+    if (durable) syncPath(tempPath)
     renameSync(tempPath, filePath)
+    if (durable && process.platform !== "win32") {
+      try {
+        syncPath(dirname(filePath))
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code
+        // Some filesystems do not support directory fsync. File data is
+        // synchronized there; the rename is only a daemon-crash fence.
+        if (code !== "EINVAL" && code !== "ENOTSUP" && code !== "EOPNOTSUPP") {
+          throw new TaskCommitUncertainError(err)
+        }
+      }
+    }
   } catch (err) {
     try { unlinkSync(tempPath) } catch {}
     throw err
@@ -41,6 +75,7 @@ export class PersistenceStore {
   public readonly baseDir: string | undefined
   private tasksDir: string
   private stateDir: string
+  private durableWrite = false
 
   constructor(baseDir?: string) {
     this.baseDir = baseDir
@@ -66,14 +101,44 @@ export class PersistenceStore {
     // no-op in the base class
   }
 
-  saveTask(task: ScheduledTask): void {
+  protected writeTask(task: ScheduledTask): void {
+    if (!isSafeTaskId(task.id)) {
+      throw new Error(`Invalid task id for persistence path: ${task.id}`)
+    }
     const taskPath = join(this.tasksDir, `${task.id}.json`)
     // Machine-read format: no indentation. Drops write size ~30-40% and
     // reduces JSON.stringify CPU. CLI/MCP responses keep pretty-print for
     // human readability; on-disk task files are never inspected by hand.
-    atomicWrite(taskPath, JSON.stringify(task))
+    atomicWrite(taskPath, JSON.stringify(task), this.durableWrite)
   }
+
+  saveTask(task: ScheduledTask): void {
+    this.writeTask(task)
+  }
+
+  /**
+   * Persist a task immediately without going through any batching layer.
+   * Subclasses that batch writes (BatchedPersistenceStore) override this to
+   * discard an older pending snapshot for the same id first. The base class
+   * routes through saveTask() so test doubles overriding saveTask() still
+   * observe durability failures.
+   */
+  saveTaskSync(task: ScheduledTask): void {
+    this.durableWrite = true
+    try {
+      this.saveTask(task)
+    } finally {
+      this.durableWrite = false
+    }
+  }
+
+  /** Drop any pending batched write for a task id (no-op for base store). */
+  discardPendingTask(_taskId: string): void {
+    // no-op in the base class
+  }
+
   loadTask(taskId: string): ScheduledTask | null {
+    if (!isSafeTaskId(taskId)) return null
     const taskPath = join(this.tasksDir, `${taskId}.json`)
     if (!existsSync(taskPath)) return null
     try {
@@ -92,7 +157,8 @@ export class PersistenceStore {
         if (!file.endsWith(".json")) continue
         try {
           const content = readFileSync(join(this.tasksDir, file), "utf8")
-          tasks.push(JSON.parse(content) as ScheduledTask)
+          const task = JSON.parse(content) as ScheduledTask
+          if (isSafeTaskId(task?.id) && file === `${task.id}.json`) tasks.push(task)
         } catch {
           // corrupted file, skip
         }
@@ -102,6 +168,7 @@ export class PersistenceStore {
   }
 
   deleteTask(taskId: string): void {
+    if (!isSafeTaskId(taskId)) return
     const taskPath = join(this.tasksDir, `${taskId}.json`)
     if (existsSync(taskPath)) {
       try { unlinkSync(taskPath) } catch {}
@@ -173,14 +240,18 @@ export class PersistenceStore {
     const stale: ScheduledTask[] = []
 
     for (const task of all) {
-      if (task.status === "running") {
-        task.status = "stale" as ScheduledTaskStatus
-        task.decisionReason = "Marked stale after daemon restart; task cannot be reclaimed."
-        task.updatedAt = Date.now()
-        this.saveTask(task)
-        stale.push(task)
-      } else if (task.status === "queued") {
+      if (!isSafeTaskId(task.id)) continue
+      if (task.status === "queued" && task.durableQueue && task.requestIdentity &&
+          !task.startedAt && task.pid == null) {
         queued.push(task)
+      } else if (task.status === "running" || task.status === "queued" || (task.status as string) === "pending") {
+        // Recovery is read-only for uncertain records. They are fences for
+        // idempotency and never enter the executable queue.
+        stale.push({
+          ...task,
+          status: "stale",
+          decisionReason: "Execution outcome is unknown after daemon restart; task will not be replayed.",
+        })
       }
     }
 
@@ -225,6 +296,7 @@ export class BatchedPersistenceStore extends PersistenceStore {
   private pending = new Map<string, ScheduledTask>()
   private flushTimer: ReturnType<typeof setTimeout> | null = null
   private flushIntervalMs: number
+  private bypassBatch = false
 
   constructor(inner: PersistenceStore, flushIntervalMs = 100) {
     // Forward the inner store's base directory so we share the same on-disk
@@ -237,12 +309,43 @@ export class BatchedPersistenceStore extends PersistenceStore {
 
   /** Queue a task for the next batched flush. Idempotent for the same id. */
   saveTask(task: ScheduledTask): void {
+    if (this.bypassBatch) {
+      super.saveTask(task)
+      return
+    }
     this.pending.set(task.id, task)
     if (this.flushTimer) return
     this.flushTimer = setTimeout(() => {
       this.flushTimer = null
       this.flush()
     }, this.flushIntervalMs)
+  }
+
+  /**
+   * Persist a task immediately and synchronously. Any older queued snapshot
+   * for the same id is discarded first so a subsequent timer flush can never
+   * regress the durable state back to queued after a dispatch was persisted.
+   */
+  saveTaskSync(task: ScheduledTask): void {
+    this.pending.delete(task.id)
+    if (this.pending.size === 0 && this.flushTimer) {
+      clearTimeout(this.flushTimer)
+      this.flushTimer = null
+    }
+    this.bypassBatch = true
+    try {
+      super.saveTaskSync(task)
+    } finally {
+      this.bypassBatch = false
+    }
+  }
+
+  discardPendingTask(taskId: string): void {
+    this.pending.delete(taskId)
+    if (this.pending.size === 0 && this.flushTimer) {
+      clearTimeout(this.flushTimer)
+      this.flushTimer = null
+    }
   }
 
   /** Force an immediate flush of all pending tasks. */

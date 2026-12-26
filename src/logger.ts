@@ -1,7 +1,7 @@
 /**
  * Debug Logger - verbose logging for troubleshooting
  *
- * Each debug session gets its own log file: <skill-root>/logs/debug-<ip>-<timestamp>.log
+ * Each debug session gets its own private log file. Never put commands in filenames.
  * On error, the log path is printed so you can share it with AI for troubleshooting.
  *
  * Performance: log() calls are buffered in memory and flushed in batches
@@ -17,7 +17,8 @@ import { join, dirname } from "path"
 import { fileURLToPath } from "url"
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
-const LOGS_DIR = join(__dirname, "..", "logs")
+const LOGS_DIR = process.env.SSH_TOOL_LOG_DIR || join(__dirname, "..", "logs")
+let sequence = 0
 let logPath = ""
 let debugEnabled = false
 
@@ -83,27 +84,24 @@ export function flushLogs(): void {
 
 /**
  * Enable debug logging.
- * @param context - { host, command, label } for filename context
- *   - CLI mode: pass host + command → debug-192.168.1.100-echo_hello-20260521-021557.log
- *   - Daemon mode: pass label="daemon" → debug-daemon-20260521-021557.log (all sessions share this file)
+ * A label or host identifies the session. Command text is excluded.
  */
 export function enableDebug(context?: { host?: string; command?: string; label?: string }): void {
-  debugEnabled = true
-  if (!existsSync(LOGS_DIR)) mkdirSync(LOGS_DIR, { recursive: true })
+  flushNow()
+  if (!existsSync(LOGS_DIR)) mkdirSync(LOGS_DIR, { recursive: true, mode: 0o700 })
 
   // Ensure buffered logs are flushed on process exit so the last 100ms of
   // debug output isn't lost when the process calls process.exit(1) or
   // terminates synchronously (before 'beforeExit' fires).
-  process.on("exit", flushNow)
 
   const parts = ["debug"]
   if (context?.label) parts.push(sanitize(context.label))
   else if (context?.host) parts.push(sanitize(context.host))
-  if (context?.command) parts.push(sanitize(context.command.slice(0, 30)))
-  parts.push(timestamp())
-
-  logPath = join(LOGS_DIR, `${parts.join("-")}.log`)
-  writeFileSync(logPath, "", "utf-8")
+  const nextPath = join(LOGS_DIR, `${parts.join("-")}-${process.pid}-${++sequence}-${timestamp()}.log`)
+  writeFileSync(nextPath, "", { flag: "wx", mode: 0o600 })
+  if (!debugEnabled) process.on("exit", flushNow)
+  logPath = nextPath
+  debugEnabled = true
   // These three bootstrap lines need to be visible immediately
   // (operators check the file right after enabling debug), so flush
   // synchronously here.

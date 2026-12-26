@@ -331,6 +331,7 @@ describe("MCP Server Tool Integration", () => {
     it("mkdirs parents and writes via sftp without a base64 echo pipeline", async () => {
       const mkdirs: string[] = []
       const writes: Array<{ path: string; data: string }> = []
+      let channelsClosed = 0
       const sftp: any = {
         mkdir: (p: string, cb: any) => { mkdirs.push(String(p)); cb(null) },
         stat: (_p: string, cb: any) => cb(new Error("not found")),
@@ -340,7 +341,7 @@ describe("MCP Server Tool Integration", () => {
           })
           return w
         },
-        end: () => {},
+        end: () => { channelsClosed++ },
       }
       const client: any = {
         sftp: (cb: any) => cb(null, sftp),
@@ -352,6 +353,17 @@ describe("MCP Server Tool Integration", () => {
       assert.ok(mkdirs.includes("/remote/deep"), `expected recursive mkdir, got: ${JSON.stringify(mkdirs)}`)
       assert.equal(writes[0]?.path, "/remote/deep/file.txt")
       assert.equal(writes[0]?.data, "hello")
+      assert.equal(channelsClosed, 2)
+    })
+
+    it("closes the write channel even on a failed write", async () => {
+      let closed = 0
+      const client = { sftp: (cb: any) => cb(null, {
+        createWriteStream: () => { throw new Error("write failed") },
+        end: () => { closed++ },
+      }) }
+      await assert.rejects(writeRemoteFileViaSftp(client, "/file", "x"), /write failed/)
+      assert.equal(closed, 1)
     })
   })
 

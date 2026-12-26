@@ -8,13 +8,14 @@
 
 import { describe, it, before, after } from "node:test"
 import assert from "node:assert/strict"
-import { existsSync, readFileSync, rmSync, readdirSync } from "fs"
-import { join, dirname } from "path"
-import { fileURLToPath } from "url"
+import { existsSync, readFileSync, rmSync, readdirSync, mkdtempSync } from "fs"
+import { join } from "path"
+import { tmpdir } from "os"
 
-const __dirname = dirname(fileURLToPath(import.meta.url))
-// Logger creates logs at <project-root>/logs/, which is dist/../logs when compiled
-const LOGS_DIR = join(__dirname, "..", "..", "logs")
+const root = mkdtempSync(join(tmpdir(), "ssh-logger-"))
+const LOGS_DIR = join(root, "logs")
+const previous = process.env.SSH_TOOL_LOG_DIR
+process.env.SSH_TOOL_LOG_DIR = LOGS_DIR
 
 function getLogFiles(): string[] {
   if (!existsSync(LOGS_DIR)) return []
@@ -25,13 +26,10 @@ function readLog(filename: string): string {
   return readFileSync(join(LOGS_DIR, filename), "utf-8")
 }
 
-// Clean up before and after all tests
-before(() => {
-  if (existsSync(LOGS_DIR)) rmSync(LOGS_DIR, { recursive: true, force: true })
-})
-
 after(() => {
-  if (existsSync(LOGS_DIR)) rmSync(LOGS_DIR, { recursive: true, force: true })
+  if (previous === undefined) delete process.env.SSH_TOOL_LOG_DIR
+  else process.env.SSH_TOOL_LOG_DIR = previous
+  rmSync(root, { recursive: true, force: true })
 })
 
 describe("Logger", () => {
@@ -77,9 +75,9 @@ describe("Logger", () => {
       assert.ok(files.some((f) => f.includes("192.168.1.100")))
     })
 
-    it("should include command in filename", () => {
+    it("keeps command text out of the filename", () => {
       const files = getLogFiles()
-      assert.ok(files.some((f) => f.includes("echo_hello")))
+      assert.ok(files.every((f) => !f.includes("echo_hello")))
     })
 
     it("should include timestamp in filename (YYYYMMDD-HHmmss)", () => {
@@ -177,8 +175,7 @@ describe("Logger", () => {
     it("should create file with just debug prefix and timestamp", () => {
       logger.enableDebug()
       const files = getLogFiles()
-      // Should have a file like debug-YYYYMMDD-HHmmss.log (no host/label)
-      const simpleFiles = files.filter((f) => /^debug-\d{8}-\d{6}\.log$/.test(f))
+      const simpleFiles = files.filter((f) => /^debug-\d+-\d+-\d{8}-\d{6}\.log$/.test(f))
       assert.ok(simpleFiles.length > 0)
     })
   })
@@ -206,6 +203,15 @@ describe("Logger", () => {
   })
 
   describe("concurrent log writes", () => {
+    it("flushes a previous session before switching files in the same tick", () => {
+      logger.enableDebug({ label: "same" })
+      const first = logger.getLogPath()
+      logger.log("test", "first-only")
+      logger.enableDebug({ label: "same" })
+      assert.notEqual(logger.getLogPath(), first)
+      assert.match(readFileSync(first, "utf8"), /first-only/)
+      assert.doesNotMatch(readFileSync(logger.getLogPath(), "utf8"), /first-only/)
+    })
     it("should handle multiple rapid log calls", () => {
       logger.enableDebug()
       // Simulate concurrent logging (like multiple daemon sessions)

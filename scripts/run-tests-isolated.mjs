@@ -19,12 +19,22 @@ if (args.length === 0) {
   process.exit(2)
 }
 
-const root = mkdtempSync(join(tmpdir(), "ssh-tool-test-"))
+// Nested test fixtures often use Unix sockets. On macOS their whole path
+// must fit in 104 bytes, so avoid the long per-user system temp directory.
+const base = process.platform === "darwin" && tmpdir().length > 24 ? "/tmp" : tmpdir()
+const root = mkdtempSync(join(base, "ssh-t-"))
+// node --test runs files in parallel processes. A shared data root allows
+// another scheduler's startup cleanup to unlink a live atomic write.
+if (args.includes("--test")) {
+  args.splice(1, 0, "--import", new URL("./test-process-state.mjs", import.meta.url).href)
+}
 const env = {
   ...process.env,
+  SSH_TOOL_TEST_ROOT: root,
   SSH_TOOL_DATA_DIR: resolve(root, "data"),
   SSH_TOOL_CACHE_DIR: resolve(root, "cache"),
   SSH_TOOL_SOCKET_DIR: resolve(root, "socket"),
+  SSH_TOOL_LOG_DIR: resolve(root, "logs"),
 }
 
 const child = spawn(args[0], args.slice(1), { stdio: "inherit", env })

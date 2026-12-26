@@ -11,12 +11,14 @@
  * Listens on IPC (named pipe / Unix socket) for commands from CLI.
  */
 
-import { createServer, type Server, type Socket } from "net"
+import { createServer, connect as netConnect, type Server, type Socket } from "net"
 import type { Client, ClientChannel } from "ssh2"
-import { readFileSync, writeFileSync, unlinkSync, existsSync } from "fs"
+import { readFileSync, writeFileSync, unlinkSync, existsSync, mkdirSync, chmodSync, lstatSync, realpathSync, linkSync, renameSync, openSync, writeSync, fsyncSync, closeSync } from "fs"
 import { createHash, randomUUID } from "crypto"
 import { spawn } from "child_process"
 import { pathToFileURL } from "url"
+import { dirname, resolve, join } from "path"
+import { StringDecoder } from "string_decoder"
 import { SSHGateway } from "./gateway.js"
 import { remoteExec, resolveRemoteCwd } from "./remote-shell.js"
 import { targetIdentityHash } from "./mcp-scheduler-contract.js"
@@ -36,9 +38,16 @@ import {
 import { SchedulerService } from "./scheduler/scheduler-service.js"
 import { BatchedPersistenceStore, PersistenceStore } from "./scheduler/persistence-store.js"
 import { migrateExecTasks } from "./scheduler/migrator.js"
-import type { AgentIdentity, HostIdentity, ScheduleRequest, ScheduledTask, TaskOutputResult } from "./scheduler/types.js"
+import type { AgentIdentity, HostIdentity, ScheduleRequest, ScheduledTask, TaskOutputResult, TaskRunResult } from "./scheduler/types.js"
 import { getDialect } from "./remote-dialect/index.js"
-import { getLegacyExecTasksDir, getSchedulerTasksDir, getSchedulerOutputsDir } from "./paths.js"
+import {
+  getLegacyExecTasksDir,
+  getSchedulerDir,
+  getSchedulerTasksDir,
+  getSchedulerOutputsDir,
+  getLegacyDaemonPidPath,
+  getLegacyDaemonSocketPath,
+} from "./paths.js"
 import { SshExecCoordinatorTransport, RemoteCoordinatorClient } from "./coordinator/client.js"
 import { CoordinatorTaskScope } from "./coordinator/task-scope.js"
 import { buildInfo } from "./build-info.js"
@@ -85,9 +94,286 @@ const DEFAULT_DAEMON_RESOURCE_LIMITS: DaemonResourceLimits = {
   maxInflightWaits: 32,
 }
 
+const PID_MARKER_PREFIX = "SSH_TOOL_PID:"
+const DAEMON_OWNERSHIP_WAIT_MS = 5000
+
+/**
+ * Incrementally decodes one output stream (UTF-8 code points may be split
+ * across chunks) and optionally strips/captures the dialect PID marker even
+ * when the marker itself is split across arbitrary chunk boundaries.
+ */
+class IncrementalOutputFilter {
+  private decoder = new StringDecoder("utf8")
+  private pending = ""
+  private ended = false
+  private markerResolved = false
+
+  constructor(
+    private readonly onText: (text: string) => void,
+    private readonly tryCapturePid?: (pid: number) => boolean,
+  ) {}
+
+  write(chunk: Buffer): void {
+    if (this.ended) return
+    const text = this.decoder.write(chunk)
+    if (!text) return
+    if (!this.tryCapturePid || this.markerResolved) {
+      this.onText(text)
+      return
+    }
+    this.pending += text
+    this.drain(false)
+  }
+
+  end(): void {
+    if (this.ended) return
+    this.ended = true
+    const tail = this.decoder.end()
+    if (tail) {
+      if (this.tryCapturePid && !this.markerResolved) this.pending += tail
+      else this.onText(tail)
+    }
+    if (this.tryCapturePid && !this.markerResolved) {
+      this.drain(true)
+      if (this.pending) {
+        const rest = this.pending
+        this.pending = ""
+        this.onText(rest)
+      }
+    } else if (this.pending) {
+      const rest = this.pending
+      this.pending = ""
+      this.onText(rest)
+    }
+  }
+
+  private drain(final: boolean): void {
+    if (!this.tryCapturePid || this.markerResolved) {
+      if (this.pending) {
+        const text = this.pending
+        this.pending = ""
+        this.onText(text)
+      }
+      return
+    }
+    while (this.pending.length > 0) {
+      const idx = this.pending.indexOf(PID_MARKER_PREFIX)
+      if (idx < 0) {
+        if (final) {
+          const text = this.pending
+          this.pending = ""
+          this.onText(text)
+          return
+        }
+        let keep = 0
+        const max = Math.min(this.pending.length, PID_MARKER_PREFIX.length - 1)
+        for (let len = max; len > 0; len--) {
+          if (PID_MARKER_PREFIX.startsWith(this.pending.slice(-len))) {
+            keep = len
+            break
+          }
+        }
+        const emitLen = this.pending.length - keep
+        if (emitLen > 0) {
+          const text = this.pending.slice(0, emitLen)
+          this.pending = this.pending.slice(emitLen)
+          this.onText(text)
+        }
+        return
+      }
+      if (idx > 0) {
+        const text = this.pending.slice(0, idx)
+        this.pending = this.pending.slice(idx)
+        this.onText(text)
+        continue
+      }
+      if (this.pending.length <= PID_MARKER_PREFIX.length) {
+        if (final) {
+          const text = this.pending
+          this.pending = ""
+          this.markerResolved = true
+          this.onText(text)
+        }
+        return
+      }
+      const rest = this.pending.slice(PID_MARKER_PREFIX.length)
+      const digitMatch = /^(\d+)/.exec(rest)
+      if (!digitMatch) {
+        const text = this.pending
+        this.pending = ""
+        this.markerResolved = true
+        this.onText(text)
+        return
+      }
+      const digits = digitMatch[1]
+      const afterDigits = rest.slice(digits.length)
+      if ((afterDigits.length === 0 || afterDigits === "\r") && !final) {
+        // Wait for the terminating character so split digits ("12" + "34")
+        // are not captured as a truncated PID, and so split CRLF terminators
+        // are consumed as part of the marker.
+        return
+      }
+      const pid = parseInt(digits, 10)
+      let consume = PID_MARKER_PREFIX.length + digits.length
+      if (this.pending[consume] === "\r" && this.pending[consume + 1] === "\n") consume += 2
+      else if (this.pending[consume] === "\n") consume += 1
+      else if (this.pending[consume] === "\r" && final) consume += 1
+      const captured = this.tryCapturePid(pid)
+      if (captured) {
+        this.pending = this.pending.slice(consume)
+        this.markerResolved = true
+      } else {
+        const text = this.pending
+        this.pending = ""
+        this.markerResolved = true
+        this.onText(text)
+        return
+      }
+    }
+  }
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolveDelay) => setTimeout(resolveDelay, ms))
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err: any) {
+    return err?.code === "EPERM"
+  }
+}
+
+function readLockRecord(lockPath: string): Record<string, any> | null {
+  try {
+    const parsed = JSON.parse(readFileSync(lockPath, "utf-8"))
+    return parsed && typeof parsed === "object" ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function createLockAtomically(lockPath: string, record: Record<string, unknown>): boolean {
+  const payload = JSON.stringify(record)
+  const tmpPath = `${lockPath}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`
+  try {
+    writeFileSync(tmpPath, payload, { mode: 0o600 })
+    try {
+      // link(2) is atomic and publishes a fully written lock record.
+      linkSync(tmpPath, lockPath)
+      return true
+    } catch (err: any) {
+      if (err?.code === "EEXIST") return false
+      if (err?.code === "EPERM" || err?.code === "ENOTSUP" || err?.code === "EXDEV") {
+        // Fallback for filesystems without hard links.
+        let fd: number | null = null
+        try {
+          fd = openSync(lockPath, "wx", 0o600)
+          writeSync(fd, payload)
+          fsyncSync(fd)
+          return true
+        } catch (fallbackErr: any) {
+          if (fallbackErr?.code === "EEXIST") return false
+          throw fallbackErr
+        } finally {
+          if (fd !== null) {
+            try { closeSync(fd) } catch {}
+          }
+        }
+      }
+      throw err
+    }
+  } finally {
+    try { unlinkSync(tmpPath) } catch {}
+  }
+}
+
+async function probeDaemonIpc(socketPath: string, timeoutMs = 400): Promise<"occupied" | "stale" | "unknown"> {
+  return new Promise((resolveProbe) => {
+    const socket = netConnect(socketPath)
+    const finish = (result: "occupied" | "stale" | "unknown") => {
+      clearTimeout(timer)
+      socket.destroy()
+      resolveProbe(result)
+    }
+    const timer = setTimeout(() => finish("unknown"), timeoutMs)
+    socket.once("connect", () => finish("occupied"))
+    socket.once("error", (err: NodeJS.ErrnoException) => {
+      finish(err.code === "ECONNREFUSED" || err.code === "ENOENT" ? "stale" : "unknown")
+    })
+    socket.once("close", () => finish("unknown"))
+  })
+}
+
+function mapLegacyHost(host: any): {
+  host: string
+  port: number
+  username: string
+  password?: string
+  privateKey?: string
+  strictHostKeyChecking?: any
+  knownHostsPath?: string
+} {
+  return {
+    host: host.host,
+    port: host.port ?? 22,
+    username: host.username,
+    password: host.password,
+    privateKey: host.privateKey,
+    strictHostKeyChecking: host.strictHostKeyChecking,
+    knownHostsPath: host.knownHostsPath,
+  }
+}
+
+function buildLegacyConnectConfig(config: any, name: string) {
+  return {
+    ...mapLegacyHost(config.target),
+    jumpHosts: (config.gateways ?? []).map((g: any) => mapLegacyHost(g)),
+    name,
+  }
+}
+
+function publicTask(task: ScheduledTask): Omit<ScheduledTask, "requestIdentity" | "durableQueue" | "submissionRejected" | "submissionUncertain"> {
+  const { requestIdentity, durableQueue, submissionRejected, submissionUncertain, ...result } = task
+  return result
+}
+
+function scheduleResultExitCode(task: ScheduledTask): number {
+  const raw = task.exitCode
+  if (task.status === "completed") {
+    return typeof raw === "number" ? raw : 1
+  }
+  if (task.status === "cancelled") {
+    return typeof raw === "number" && raw !== 0 ? raw : 130
+  }
+  if (task.status === "timeout") {
+    return typeof raw === "number" && raw !== 0 ? raw : 124
+  }
+  if (task.status === "failed" || task.status === "stale") {
+    return typeof raw === "number" && raw !== 0 ? raw : 1
+  }
+  return typeof raw === "number" && raw !== 0 ? raw : 1
+}
+
 interface SocketRequestState {
   inflight: number
   closed: boolean
+}
+
+interface DaemonOwnershipPaths {
+  pidPath: string
+  lockPath: string
+  legacyPidPaths: string[]
+  legacySocketPaths: string[]
+  isolated: boolean
+}
+
+interface ScheduledStreamHandle {
+  promise: Promise<TaskRunResult>
+  stop: () => void
 }
 
 function execScheduledStreamSingle(
@@ -98,25 +384,48 @@ function execScheduledStreamSingle(
   onPid?: (pid: number) => void,
   sessionKey?: string,
   cwd?: string,
-): Promise<{ code: number; stdout: string; stderr: string; signal?: string }> {
-  return new Promise((resolve, reject) => {
+): ScheduledStreamHandle {
+  let stopHandle: () => void = () => {}
+  const promise = new Promise<TaskRunResult>((resolve, reject) => {
     const wrappedCommand = getDialect(sessionKey).buildExec(command, cwd ? { cwd } : undefined)
     let pid: number | null = null
     let pidCaptured = false
     let settled = false
     let timer: ReturnType<typeof setTimeout> | null = null
     let streamRef: ClientChannel | null = null
+    const capturePid = (value: number): boolean => {
+      if (pidCaptured) return false
+      pid = value
+      pidCaptured = true
+      onPid?.(value)
+      return true
+    }
+    const stdoutFilter = new IncrementalOutputFilter((text) => {
+      if (!settled) onOutput?.(text, "")
+    })
+    const stderrFilter = new IncrementalOutputFilter((text) => {
+      if (!settled) onOutput?.("", text)
+    }, capturePid)
+    let filtersEnded = false
+    const finishFilters = (): void => {
+      if (filtersEnded) return
+      filtersEnded = true
+      stdoutFilter.end()
+      stderrFilter.end()
+    }
 
     const settle = (fn: () => void): void => {
       if (settled) return
       settled = true
-      if (timer) clearTimeout(timer)
+      if (timer) {
+        clearTimeout(timer)
+        timer = null
+      }
       fn()
     }
-
-    // Start the deadline before asking ssh2 to open a channel. A dead or
-    // half-open connection can leave the exec callback pending forever.
-    timer = setTimeout(() => {
+    stopHandle = () => {
+      if (settled) return
+      settle(() => resolve({ code: 130, stdout: "", stderr: "", signal: "SIGTERM" }))
       if (pid) {
         const killCmd = getDialect(sessionKey).buildKill(pid)
         try { client.exec(killCmd, () => {}) } catch {}
@@ -124,7 +433,21 @@ function execScheduledStreamSingle(
       if (streamRef) {
         try { streamRef.close() } catch {}
       }
-      settle(() => resolve({ code: 124, stdout: "", stderr: "", signal: "TERM" }))
+    }
+
+    // Start the deadline before asking ssh2 to open a channel. A dead or
+    // half-open connection can leave the exec callback pending forever.
+    timer = setTimeout(() => {
+      if (settled) return
+      finishFilters()
+      settle(() => resolve({ code: 124, stdout: "", stderr: "", signal: "TERM", timedOut: true }))
+      if (pid) {
+        const killCmd = getDialect(sessionKey).buildKill(pid)
+        try { client.exec(killCmd, () => {}) } catch {}
+      }
+      if (streamRef) {
+        try { streamRef.close() } catch {}
+      }
     }, timeoutMs)
 
     try {
@@ -140,27 +463,17 @@ function execScheduledStreamSingle(
         }
 
         stream.on("data", (data: Buffer) => {
-          if (!settled) onOutput?.(data.toString(), "")
+          if (!settled) stdoutFilter.write(data)
         })
 
         stream.stderr.on("data", (data: Buffer) => {
           if (settled) return
-          const text = data.toString()
-          if (!pidCaptured) {
-            const pidMatch = text.match(getDialect(sessionKey).pidMarkerPattern())
-            if (pidMatch) {
-              pid = parseInt(pidMatch[1], 10)
-              onPid?.(pid)
-              pidCaptured = true
-              const remaining = text.replace(/SSH_TOOL_PID:\d+\n?/, "")
-              if (remaining) onOutput?.("", remaining)
-              return
-            }
-          }
-          onOutput?.("", text)
+          stderrFilter.write(data)
         })
 
         stream.on("close", (code?: number, signal?: string) => {
+          if (settled) return
+          finishFilters()
           if (code === undefined) {
             settle(() => reject(new Error("Stream closed without an exit code (connection may have dropped)")))
             return
@@ -169,6 +482,7 @@ function execScheduledStreamSingle(
         })
 
         stream.on("error", (streamErr: Error) => {
+          if (settled) return
           settle(() => reject(new Error(`Stream error: ${streamErr.message}`)))
         })
       })
@@ -176,6 +490,23 @@ function execScheduledStreamSingle(
       settle(() => reject(err instanceof Error ? err : new Error(String(err))))
     }
   })
+  return { promise, stop: () => stopHandle() }
+}
+
+export function execScheduledStreamHandle(
+  client: Client,
+  command: string,
+  timeoutMs: number,
+  onOutput?: (stdout: string, stderr: string) => void,
+  onPid?: (pid: number) => void,
+  cwd?: string,
+  sessionKey?: string,
+): ScheduledStreamHandle {
+  // Keep the entire user command in one remote shell. Splitting on `;` here
+  // changes shell state and makes the timeout apply once per segment. The
+  // dialect wrapper owns cwd construction so Windows never receives a POSIX
+  // `cd ... &&` prefix.
+  return execScheduledStreamSingle(client, command, timeoutMs, onOutput, onPid, sessionKey, cwd)
 }
 
 export async function execScheduledStream(
@@ -187,11 +518,7 @@ export async function execScheduledStream(
   cwd?: string,
   sessionKey?: string,
 ): Promise<{ code: number; stdout: string; stderr: string; signal?: string }> {
-  // Keep the entire user command in one remote shell. Splitting on `;` here
-  // changes shell state and makes the timeout apply once per segment. The
-  // dialect wrapper owns cwd construction so Windows never receives a POSIX
-  // `cd ... &&` prefix.
-  return execScheduledStreamSingle(client, command, timeoutMs, onOutput, onPid, sessionKey, cwd)
+  return execScheduledStreamHandle(client, command, timeoutMs, onOutput, onPid, cwd, sessionKey).promise
 }
 
 export class SSHDaemon {
@@ -216,7 +543,13 @@ export class SSHDaemon {
   private coordinatorInstallationId = randomUUID()
   private coordinatorRegisteredClients = new Set<string>()
   private readonly coordinatorEnabled: boolean
-  private scheduler: SchedulerService
+  private schedulerInstance: SchedulerService | undefined
+  private schedulerCreatedByDaemon = false
+  private readonly explicitPipePath: string | undefined
+  private readonly instanceId = randomUUID()
+  private ownership: DaemonOwnershipPaths | null = null
+  private dataLockPath: string | null = null
+  private pidWritten = false
   private stopping = false
   private resourceLimits: DaemonResourceLimits
   private socketRequestStates = new WeakMap<Socket, SocketRequestState>()
@@ -246,24 +579,38 @@ export class SSHDaemon {
       connectionTimeout: 15000,
       maxSessions: 50,
     })
-    this.scheduler = opts?.scheduler ?? new SchedulerService({
+    this.explicitPipePath = opts?.pipePath
+    if (opts?.scheduler) {
+      this.schedulerInstance = opts.scheduler
+    }
+  }
+
+  private ensureScheduler(): SchedulerService {
+    if (this.schedulerInstance) return this.schedulerInstance
+    this.schedulerCreatedByDaemon = true
+    this.schedulerInstance = new SchedulerService({
       hooks: {
         onTaskStarted: (task) => { this.beginCoordinatorTask(task) },
         onTaskFinished: (task) => { this.finishCoordinatorTask(task) },
       },
-      // Use batched persistence so a task's many state-transition writes
-      // (create → queue → start → finish) coalesce into ~1 disk write per
-      // 100ms quiet window instead of 6-8 synchronous writeFileSync calls
-      // hitting the event loop on every transition.
+      // Only rebuildable metadata may use the batch; admission, dispatch,
+      // and terminal task records are written through synchronously.
       persistence: new BatchedPersistenceStore(new PersistenceStore()),
       runner: {
-        start: async (task, onOutput) => {
+        start: (task, onOutput) => {
           const conn = this.resolveTaskConnection(task)
-          if (!conn) throw new Error(`Session ${task.sessionId} not found for scheduled task`)
+          if (!conn) return Promise.reject(new Error(`Session ${task.sessionId} not found for scheduled task`))
           const client = conn.getFinalClient()
-          return execScheduledStream(client, task.command, task.timeoutMs ?? 120_000, onOutput, (pid) => {
-            task.pid = pid
-          }, task.effectiveCwd, conn.getHostId?.() ?? task.hostId)
+          const handle = execScheduledStreamHandle(
+            client,
+            task.command,
+            task.timeoutMs ?? 120_000,
+            onOutput,
+            (pid) => { task.pid = pid },
+            task.effectiveCwd,
+            conn.getHostId?.() ?? task.hostId,
+          )
+          return Object.assign(handle.promise, { stop: handle.stop })
         },
         cancel: (task) => {
           // Backstop cancel: if the scheduler's own background-task
@@ -285,7 +632,7 @@ export class SSHDaemon {
         startBackground: (
           task: any,
           onOutput: (stdout: string, stderr: string) => void,
-          onClose: (code: number, signal?: string) => void
+          onClose: (code: number, signal?: string, timedOut?: boolean) => void
         ) => {
           const conn = this.resolveTaskConnection(task)
           if (!conn) throw new Error(`Session ${task.sessionId} not found for background task`)
@@ -299,29 +646,78 @@ export class SSHDaemon {
           let closed = false
           let stream: ClientChannel | null = null
           let timeoutId: ReturnType<typeof setTimeout> | null = null
+          let execStartTimeout: ReturnType<typeof setTimeout> | null = null
+          const handleTimeoutMs = typeof task.timeoutMs === "number" && Number.isFinite(task.timeoutMs) && task.timeoutMs > 0
+            ? task.timeoutMs
+            : BACKGROUND_HANDLE_TIMEOUT_MS
 
-          const finalize = (code: number, signal?: string) => {
-            if (closed) return
-            closed = true
+          const clearTimers = (): void => {
             if (timeoutId) { clearTimeout(timeoutId); timeoutId = null }
-            if (stream) { try { stream.close() } catch { /* best-effort */ } }
-            onClose(code, signal)
+            if (execStartTimeout) { clearTimeout(execStartTimeout); execStartTimeout = null }
           }
 
-          // exec 启动超时：在死 client 上 client.exec 的回调可能永远不触发，
-          // 原本要等 5 分钟 hard timeout。这里加 30s 短超时，回调未触发就
-          // 立即 finalize，让用户尽快看到失败而不是假死。
-          let execStartTimeout: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+          const finalize = (code: number, signal?: string, timedOut?: boolean) => {
             if (closed) return
-            if (!stream) {
-              log("daemon", `Background task ${task.id} exec did not start within 30s, force-stopping (likely dead session)`)
-              onOutput("", "exec did not start within 30s (session may be disconnected)")
-              finalize(1, "SIGKILL")
-            }
-          }, 30_000)
+            closed = true
+            clearTimers()
+            if (stream) { try { stream.close() } catch { /* best-effort */ } }
+            onClose(code, signal, timedOut)
+          }
 
-          client.exec(wrappedCommand, (err, s) => {
+          const killPid = (): void => {
+            if (!currentPid) return
+            try {
+              const killCmd = getDialect(hostId).buildKill(currentPid, { group: true })
+              client.exec(killCmd, () => {})
+            } catch { /* best-effort */ }
+          }
+
+          const capturePid = (value: number): boolean => {
+            if (pidCaptured) return false
+            pidCaptured = true
+            currentPid = value
+            task.pid = value
+            return true
+          }
+          const stdoutFilter = new IncrementalOutputFilter((text) => {
+            if (!closed) onOutput(text, "")
+          }, capturePid)
+          const stderrFilter = new IncrementalOutputFilter((text) => {
+            if (!closed) onOutput("", text)
+          }, capturePid)
+
+          // Overall task deadline starts immediately so the total budget
+          // covers exec-channel startup, not just the stream lifetime.
+          timeoutId = setTimeout(() => {
+            if (closed) return
+            log("daemon", `Background task ${task.id} timed out after ${handleTimeoutMs}ms, force-stopping`)
+            killPid()
+            finalize(124, "SIGKILL", true)
+          }, handleTimeoutMs)
+
+          // On dead clients client.exec may never invoke its callback. Keep a
+          // shorter start guard when the task budget is longer than 30s; the
+          // overall deadline above handles shorter budgets.
+          if (handleTimeoutMs > 30_000) {
+            execStartTimeout = setTimeout(() => {
+              if (closed) return
+              if (!stream) {
+                log("daemon", `Background task ${task.id} exec did not start within 30s, force-stopping (likely dead session)`)
+                onOutput("", "exec did not start within 30s (session may be disconnected)")
+                finalize(124, "SIGKILL", true)
+              }
+            }, 30_000)
+          }
+
+          try {
+            client.exec(wrappedCommand, (err, s) => {
             if (execStartTimeout) { clearTimeout(execStartTimeout); execStartTimeout = null }
+            if (closed) {
+              // The task was stopped/timed out before the channel arrived.
+              // Close the late channel immediately without publishing output.
+              if (s) { try { s.close() } catch { /* best-effort */ } }
+              return
+            }
             if (err) {
               logError("daemon", `Failed to start background task ${task.id}`, err)
               onOutput("", err.message)
@@ -330,143 +726,134 @@ export class SSHDaemon {
             }
             stream = s
 
-            // Hard timeout: if the SSH stream never emits close/error for
-            // 5 minutes (e.g. partition), force-stop so daemon shutdown isn't
-            // blocked forever.
-            timeoutId = setTimeout(() => {
-              if (closed) return
-              log("daemon", `Background task ${task.id} orphaned, force-stopping after ${BACKGROUND_HANDLE_TIMEOUT_MS}ms`)
-              finalize(1, "SIGKILL")
-            }, BACKGROUND_HANDLE_TIMEOUT_MS)
-
             stream.on("data", (data: Buffer) => {
-              const text = data.toString()
-              if (!pidCaptured) {
-                const pidMatch = text.match(getDialect(hostId).pidMarkerPattern())
-                if (pidMatch) {
-                  currentPid = parseInt(pidMatch[1])
-                  task.pid = currentPid
-                  pidCaptured = true
-                  const remaining = text.replace(/SSH_TOOL_PID:\d+\n?/, '')
-                  if (remaining) onOutput(remaining, "")
-                } else {
-                  onOutput(text, "")
-                }
-              } else {
-                onOutput(text, "")
-              }
+              if (closed) return
+              stdoutFilter.write(data)
             })
 
             stream.stderr.on("data", (data: Buffer) => {
-              const text = data.toString()
-              if (!pidCaptured) {
-                const pidMatch = text.match(getDialect(hostId).pidMarkerPattern())
-                if (pidMatch) {
-                  currentPid = parseInt(pidMatch[1])
-                  task.pid = currentPid
-                  pidCaptured = true
-                  const remaining = text.replace(/SSH_TOOL_PID:\d+\n?/, '')
-                  if (remaining) onOutput("", remaining)
-                } else {
-                  onOutput("", text)
-                }
-              } else {
-                onOutput("", text)
-              }
+              if (closed) return
+              stderrFilter.write(data)
             })
 
             stream.on("close", (code?: number, signal?: string) => {
+              if (closed) return
+              stdoutFilter.end()
+              stderrFilter.end()
               finalize(code ?? 1, signal)
             })
 
             stream.on("error", (streamErr) => {
+              if (closed) return
               onOutput("", streamErr.message)
               finalize(1)
             })
-          })
+            })
+          } catch (err: any) {
+            if (!closed) {
+              logError("daemon", `Failed to start background task ${task.id}`, err)
+              onOutput("", err instanceof Error ? err.message : String(err))
+              finalize(1)
+            }
+          }
 
           return {
             get pid() { return currentPid },
             stop: () => {
               if (closed) return
-              if (currentPid) {
-                const killCmd = getDialect(hostId).buildKill(currentPid, { group: true })
-                client.exec(killCmd, () => {})
-              }
+              killPid()
               finalize(128 + 15, "SIGTERM")
             }
           }
         }
       },
     })
+    return this.schedulerInstance
+  }
+
+  private get scheduler(): SchedulerService {
+    return this.ensureScheduler()
   }
 
   async start(): Promise<void> {
-    // Write PID file
-    this.writePid()
-
-    this.server = createServer((socket) => this.handleConnection(socket))
-
-    // Singleton check: prevent duplicate daemon instances
-    if (this.isExistingDaemonAlive()) {
-      throw new Error("Daemon already running. Use the existing daemon instead of starting a new one.")
-    }
-
-    // Clean up stale socket file on Unix (only if no live daemon owns it)
-    if (process.platform !== "win32" && existsSync(this.pipePath)) {
-      try {
-        unlinkSync(this.pipePath)
-      } catch {
-        // ignore
-      }
-    }
-
-    await new Promise<void>((resolve, reject) => {
-      this.server!.listen(this.pipePath, () => resolve())
-      this.server!.on("error", reject)
-    })
-
-    // Restrict socket access on Unix (owner only)
-    if (process.platform !== "win32") {
-      try {
-        const { chmodSync } = await import("fs")
-        chmodSync(this.pipePath, 0o600)
-      } catch {
-        // non-fatal
-      }
-    }
-
-    // One-shot migration of legacy exec-tasks → scheduler layout. Idempotent;
-    // counts are logged so operators can see the first-boot migration size.
+    this.ensureSocketParent()
+    // Ownership must be acquired before any scheduler recovery/cleanup runs
+    // (the default scheduler is constructed lazily below, only after this).
+    await this.acquireOwnership()
     try {
-      const migration = migrateExecTasks({
-        srcDir: getLegacyExecTasksDir(),
-        destTaskDir: getSchedulerTasksDir(),
-        destOutputDir: getSchedulerOutputsDir(),
-      })
-      if (migration.migrated > 0 || migration.failed > 0) {
-        log("daemon", `migrated ${migration.migrated} legacy tasks (skipped=${migration.skipped}, failed=${migration.failed})`)
+      const schedulerDir = getSchedulerDir()
+      mkdirSync(schedulerDir, { recursive: true, mode: 0o700 })
+      const dataLockPath = join(schedulerDir, "daemon.lock")
+      await this.acquireLockFile(dataLockPath)
+      this.dataLockPath = dataLockPath
+      if (process.platform !== "win32" && existsSync(this.pipePath)) {
+        const prior = lstatSync(this.pipePath, { throwIfNoEntry: false })
+        const probe = await probeDaemonIpc(this.pipePath, 500)
+        if (probe !== "stale") {
+          throw new Error("Daemon already running. Use the existing daemon instead of starting a new one.")
+        }
+        // Only remove a refused socket. Preserve files of other types.
+        const current = lstatSync(this.pipePath, { throwIfNoEntry: false })
+        if (current && (!prior || !current.isSocket() || current.dev !== prior.dev || current.ino !== prior.ino)) {
+          throw new Error("Daemon socket path is occupied or changed during probe.")
+        }
+        if (current) unlinkSync(this.pipePath)
       }
+
+      this.writePid()
+
+      // Scheduler construction performs restore/cleanup; it must happen only
+      // after exclusive daemon ownership has been established.
+      this.ensureScheduler()
+
+      this.server = createServer((socket) => this.handleConnection(socket))
+      await new Promise<void>((resolve, reject) => {
+        this.server!.once("error", reject)
+        this.server!.listen(this.pipePath, () => {
+          this.server!.off("error", reject)
+          resolve()
+        })
+      })
+      // Restrict socket access on Unix (owner only)
+      if (process.platform !== "win32") {
+        try { chmodSync(this.pipePath, 0o600) } catch { /* non-fatal */ }
+      }
+
+      // One-shot migration of legacy exec-tasks → scheduler layout. Idempotent;
+      // counts are logged so operators can see the first-boot migration size.
+      try {
+        const migration = migrateExecTasks({
+          srcDir: getLegacyExecTasksDir(),
+          destTaskDir: getSchedulerTasksDir(),
+          destOutputDir: getSchedulerOutputsDir(),
+        })
+        if (migration.migrated > 0 || migration.failed > 0) {
+          log("daemon", `migrated ${migration.migrated} legacy tasks (skipped=${migration.skipped}, failed=${migration.failed})`)
+        }
+      } catch (err) {
+        // Migration failure must not block daemon startup; legacy data is
+        // preserved on disk and will be retried on next boot.
+        log("daemon", `migrator threw: ${(err as Error).message}`)
+      }
+
+      // Start idle sweeper
+      this.idleSweeper = setInterval(() => this.sweepIdle(), 30_000)
+
+      // Graceful shutdown (cross-platform)
+      process.on("SIGTERM", this.signalShutdownHandler)
+      process.on("SIGINT", this.signalShutdownHandler)
+      if (process.platform === "win32") {
+        // Windows: handle Ctrl+C and process exit
+        process.on("SIGHUP", this.signalShutdownHandler)
+      }
+
+      console.log(`[daemon] listening on ${this.pipePath}`)
+      console.log(`[daemon] idle timeout: ${this.idleTimeoutMs / 1000}s`)
+      console.log(`[daemon] build: ${buildInfo.version} ${buildInfo.commit} ${buildInfo.builtAt}`)
     } catch (err) {
-      // Migration failure must not block daemon startup; legacy data is
-      // preserved on disk and will be retried on next boot.
-      log("daemon", `migrator threw: ${(err as Error).message}`)
+      await this.cleanupFailedStart()
+      throw err
     }
-
-    // Start idle sweeper
-    this.idleSweeper = setInterval(() => this.sweepIdle(), 30_000)
-
-    // Graceful shutdown (cross-platform)
-    process.on("SIGTERM", this.signalShutdownHandler)
-    process.on("SIGINT", this.signalShutdownHandler)
-    if (process.platform === "win32") {
-      // Windows: handle Ctrl+C and process exit
-      process.on("SIGHUP", this.signalShutdownHandler)
-    }
-
-    console.log(`[daemon] listening on ${this.pipePath}`)
-    console.log(`[daemon] idle timeout: ${this.idleTimeoutMs / 1000}s`)
-    console.log(`[daemon] build: ${buildInfo.version} ${buildInfo.commit} ${buildInfo.builtAt}`)
   }
 
   async shutdown(): Promise<void> {
@@ -495,10 +882,18 @@ export class SSHDaemon {
     }
     // scheduler.dispose() stops any running background-task streams and
     // clears associated timers, so we don't need a separate handle map here.
-    this.scheduler.dispose()
+    try {
+      this.schedulerInstance?.dispose?.()
+    } catch {
+      // best-effort shutdown
+    }
     await Promise.allSettled(Array.from(this.coordinatorScopes.values()).map((scope) => scope.dispose()))
     this.coordinatorScopes.clear()
-    await this.gateway.disconnectAll()
+    try {
+      await this.gateway.disconnectAll()
+    } catch (err) {
+      logError("daemon", "Could not disconnect every SSH session during shutdown", err instanceof Error ? err : new Error(String(err)))
+    }
     this.forwardManagers.clear()
     for (const socket of this.sockets) {
       try { socket.end() } catch {}
@@ -511,7 +906,7 @@ export class SSHDaemon {
       })
       this.server = null
     }
-    this.removePid()
+    this.cleanupOwnership()
   }
 
   async handleFatal(err: Error, opts?: { restart?: boolean; exit?: boolean }): Promise<void> {
@@ -650,6 +1045,7 @@ export class SSHDaemon {
             uptime: Math.floor((Date.now() - this.startedAt) / 1000),
             sessionCount: this.gateway.listSessions().length,
             build: buildInfo,
+            instanceId: this.instanceId,
           },
         }
         break
@@ -703,6 +1099,10 @@ export class SSHDaemon {
         resp = await this.handlePortForward(req)
         break
 
+      case "submitSchedule":
+        resp = await this.handleSchedule(req, true)
+        break
+
       case "schedule":
         resp = await this.handleSchedule(req as any)
         break
@@ -741,10 +1141,6 @@ export class SSHDaemon {
 
       case "cleanupOutputs":
         resp = this.handleCleanupOutputs(req as any)
-        break
-
-      case "abortActiveTasks":
-        resp = this.handleAbortActiveTasks(req as any)
         break
 
       default:
@@ -803,29 +1199,11 @@ export class SSHDaemon {
       return { id: req.id, ok: false, error: "Config must have target.host and target.username" }
     }
 
-    const jumpHosts = (config.gateways ?? []).map((g: any) => ({
-      host: g.host,
-      port: g.port ?? 22,
-      username: g.username,
-      password: g.password,
-      privateKey: g.privateKey,
-      strictHostKeyChecking: g.strictHostKeyChecking,
-      knownHostsPath: g.knownHostsPath,
-    }))
-
     try {
       const data = await this.withPendingConnect(configHash, async () => {
-        const session = await this.gateway.connectSimple({
-          host: config.target.host,
-          port: config.target.port ?? 22,
-          username: config.target.username,
-          password: config.target.password,
-          privateKey: config.target.privateKey,
-          strictHostKeyChecking: config.target.strictHostKeyChecking,
-          knownHostsPath: config.target.knownHostsPath,
-          jumpHosts,
-          name: `daemon-${config.target.host}`,
-        })
+        const session = await this.gateway.connectSimple(
+          buildLegacyConnectConfig(config, `daemon-${config.target.host}`),
+        )
         this.sessionMap.set(configHash, {
           sessionId: session.id,
           configHash,
@@ -969,25 +1347,11 @@ export class SSHDaemon {
       return { id: req.id, ok: false, error: "Config must have target.host and target.username" }
     }
 
-    const jumpHosts = (config.gateways ?? []).map((g: any) => ({
-      host: g.host,
-      port: g.port ?? 22,
-      username: g.username,
-      password: g.password,
-      privateKey: g.privateKey,
-    }))
-
     try {
       const data = await this.withPendingConnect(configHash, async () => {
-        const session = await this.gateway.connectSimple({
-          host: config.target.host,
-          port: config.target.port ?? 22,
-          username: config.target.username,
-          password: config.target.password,
-          privateKey: config.target.privateKey,
-          jumpHosts,
-          name: `daemon-${config.target.host}`,
-        })
+        const session = await this.gateway.connectSimple(
+          buildLegacyConnectConfig(config, `daemon-${config.target.host}`),
+        )
         this.sessionMap.set(configHash, {
           sessionId: session.id,
           configHash,
@@ -1036,64 +1400,49 @@ export class SSHDaemon {
     }
   }
 
-  private async handleSchedule(req: { id: string; params: ScheduleRequest }): Promise<IPCResponse> {
+  private async handleSchedule(req: { id: string; params: ScheduleRequest }, submitOnly = false): Promise<IPCResponse> {
     try {
       const decision = this.scheduler.schedule(req.params)
-      if (decision.action === "run_now" && decision.taskId && !req.params.background) {
-        try {
-          const task = await this.scheduler.waitTask(decision.taskId, req.params.timeoutMs ?? 120_000)
-          if (task.status === "running" || task.status === "queued") {
-            return {
-              id: req.id,
-              ok: true,
-              data: {
-                ...decision,
-                action: task.status === "queued" ? "queued" : decision.action,
-                taskId: task.id,
-                reason: `${decision.reason} Command is still ${task.status}; use ssh_exec_status with task_id=${task.id}.`,
-                waitTimedOut: true,
-                result: undefined,
-              },
-            }
-          }
-          const output = this.scheduler.getTaskOutput(task.id, "tail")
-          return {
-            id: req.id,
-            ok: true,
-            data: {
-              ...decision,
-              result: {
-                stdout: output.stdout,
-                stderr: output.stderr,
-                code: task.exitCode ?? 0,
-                signal: task.signal ?? undefined,
-                stdoutBytes: output.stdoutBytes,
-                stderrBytes: output.stderrBytes,
-                stdoutPath: output.stdoutPath,
-                stderrPath: output.stderrPath,
-                outputFiles: output.outputFiles,
-                truncated: output.truncated,
-                stdoutTruncated: output.stdoutTruncated,
-                stderrTruncated: output.stderrTruncated,
-                stdoutFileTruncated: output.stdoutFileTruncated,
-                stderrFileTruncated: output.stderrFileTruncated,
-              },
-            },
-          }
-        } catch (waitErr: any) {
-          return {
-            id: req.id,
-            ok: true,
-            data: {
-              ...decision,
-              reason: decision.reason + " (wait failed: " + waitErr.message + ")",
-            },
-          }
-        }
+      if (!submitOnly && decision.action === "run_now" && decision.taskId && !req.params.background) {
+        const outcome = await this.waitForScheduleResult(decision.taskId, req.params.timeoutMs ?? 120_000)
+        return { id: req.id, ok: true, data: { ...decision, ...outcome, reason: outcome.reason ?? decision.reason } }
       }
       return { id: req.id, ok: true, data: decision }
     } catch (err: any) {
       return { id: req.id, ok: false, error: err.message }
+    }
+  }
+
+  private async waitForScheduleResult(taskId: string, timeoutMs?: number): Promise<Record<string, unknown>> {
+    try {
+      const task = await this.scheduler.waitTask(taskId, timeoutMs)
+      if (task.status === "running" || task.status === "queued") {
+        return {
+          ...(task.status === "queued" && { action: "queued" }),
+          status: task.status,
+          reason: `Command is still ${task.status}; use ssh_exec_status with task_id=${taskId}.`,
+          waitTimedOut: true,
+        }
+      }
+      const output = this.scheduler.getTaskOutput(taskId, "tail")
+      return {
+        status: task.status,
+        reason: task.decisionReason,
+        persistenceError: task.persistenceError,
+        result: {
+          ...output,
+          code: scheduleResultExitCode(task),
+          status: task.status,
+          signal: task.signal ?? undefined,
+        },
+      }
+    } catch (err: any) {
+      return {
+        status: "unknown",
+        waitTimedOut: false,
+        waitError: err.message,
+        reason: `Could not confirm result for task_id=${taskId}: ${err.message}`,
+      }
     }
   }
 
@@ -1106,10 +1455,14 @@ export class SSHDaemon {
     }
   }
 
-  private async handleWaitTask(req: { id: string; params: { taskId: string; timeoutMs?: number } }): Promise<IPCResponse> {
+  private async handleWaitTask(req: { id: string; params: { taskId: string; timeoutMs?: number; scheduleResult?: boolean } }): Promise<IPCResponse> {
     try {
+      if (req.params.scheduleResult) {
+        const outcome = await this.waitForScheduleResult(req.params.taskId, req.params.timeoutMs)
+        return { id: req.id, ok: true, data: outcome }
+      }
       const task = await this.scheduler.waitTask(req.params.taskId, req.params.timeoutMs)
-      return { id: req.id, ok: true, data: task }
+      return { id: req.id, ok: true, data: publicTask(task) }
     } catch (err: any) {
       return { id: req.id, ok: false, error: err.message }
     }
@@ -1117,8 +1470,10 @@ export class SSHDaemon {
 
   private handleDequeueTask(req: { id: string; params: { taskId: string; agent?: AgentIdentity } }): IPCResponse {
     try {
+      this.assertTaskOwner(req.params.taskId, req.params.agent)
       const success = this.scheduler.dequeueTask(req.params.taskId)
-      return { id: req.id, ok: true, data: { dequeued: success } }
+      const persistenceError = success ? undefined : this.scheduler.getTask(req.params.taskId)?.persistenceError
+      return { id: req.id, ok: true, data: { dequeued: success, persistenceError } }
     } catch (err: any) {
       return { id: req.id, ok: false, error: err.message }
     }
@@ -1171,10 +1526,21 @@ export class SSHDaemon {
     }
   }
 
-  private handleCancelTask(req: { id: string; params: { taskId: string } }): IPCResponse {
+  // Unix IPC is private to the same uid. Agent IDs scope cooperative MCP
+  // callers; an agent ID supplied over IPC is not OS authentication.
+  private assertTaskOwner(taskId: string, agent?: AgentIdentity): void {
+    if (agent === undefined) return // Existing same-uid CLI administration.
+    if (!agent?.id || this.scheduler.getTask(taskId)?.agentId !== agent.id) {
+      throw new Error("Task does not belong to the requesting agent.")
+    }
+  }
+
+  private handleCancelTask(req: { id: string; params: { taskId: string; agent?: AgentIdentity } }): IPCResponse {
     try {
+      this.assertTaskOwner(req.params.taskId, req.params.agent)
       const cancelled = this.scheduler.cancelTask(req.params.taskId)
-      return { id: req.id, ok: true, data: { cancelled } }
+      const persistenceError = cancelled ? undefined : this.scheduler.getTask(req.params.taskId)?.persistenceError
+      return { id: req.id, ok: true, data: { cancelled, persistenceError } }
     } catch (err: any) {
       return { id: req.id, ok: false, error: err.message }
     }
@@ -1220,7 +1586,7 @@ export class SSHDaemon {
     try {
       const task = this.scheduler.getTask(req.params.taskId)
       if (!task) return { id: req.id, ok: false, error: `Task ${req.params.taskId} not found` }
-      return { id: req.id, ok: true, data: task }
+      return { id: req.id, ok: true, data: publicTask(task) }
     } catch (err: any) {
       return { id: req.id, ok: false, error: err.message }
     }
@@ -1229,15 +1595,6 @@ export class SSHDaemon {
   private handleCleanupOutputs(req: { id: string; params: Record<string, never> }): IPCResponse {
     try {
       const result = this.scheduler.cleanupOutputs()
-      return { id: req.id, ok: true, data: result }
-    } catch (err: any) {
-      return { id: req.id, ok: false, error: err.message }
-    }
-  }
-
-  private handleAbortActiveTasks(req: { id: string; params: { reason: string } }): IPCResponse {
-    try {
-      const result = this.scheduler.abortActiveTasks(req.params.reason)
       return { id: req.id, ok: true, data: result }
     } catch (err: any) {
       return { id: req.id, ok: false, error: err.message }
@@ -1347,7 +1704,7 @@ export class SSHDaemon {
           if (!taskId) return { id: req.id, ok: false, error: "taskId is required" }
           const task = this.scheduler.getTask(taskId)
           if (!task) return { id: req.id, ok: false, error: `Task ${taskId} not found` }
-          return { id: req.id, ok: true, data: task }
+          return { id: req.id, ok: true, data: publicTask(task) }
         }
         case "output": {
           if (!taskId) return { id: req.id, ok: false, error: "taskId is required" }
@@ -1480,47 +1837,229 @@ export class SSHDaemon {
     }
   }
 
-  private isExistingDaemonAlive(): boolean {
-    for (const pidPath of getPidPathCandidates()) {
-      try {
-        if (!existsSync(pidPath)) continue
-        const pid = parseInt(readFileSync(pidPath, "utf-8").trim(), 10)
-        if (isNaN(pid) || pid <= 0) continue
-        // The current process may have just written its own PID via writePid().
-        // A daemon should never consider itself a duplicate of itself.
-        if (pid === process.pid) continue
-        // process.kill(pid, 0) checks if process is alive without sending a signal
-        process.kill(pid, 0)
-        return true
-      } catch {
-        continue
+  private getOwnershipPaths(): DaemonOwnershipPaths {
+    const defaultPipe = resolve(getPipePath())
+    const actualPipe = resolve(this.pipePath)
+    if (this.explicitPipePath && actualPipe !== defaultPipe) {
+      // Explicit --pipe gets isolated sibling ownership files so tests and
+      // independent custom sockets never contend with the default daemon or
+      // with legacy ~/.ssh-exec-daemon.* paths.
+      if (process.platform === "win32") {
+        const suffix = createHash("sha1").update(actualPipe).digest("hex").slice(0, 12)
+        const dir = dirname(getPidPath())
+        const pidPath = join(dir, `daemon-${suffix}.pid`)
+        return { pidPath, lockPath: `${pidPath}.lock`, legacyPidPaths: [], legacySocketPaths: [], isolated: true }
+      }
+      return {
+        pidPath: `${actualPipe}.pid`,
+        lockPath: `${actualPipe}.lock`,
+        legacyPidPaths: [],
+        legacySocketPaths: [],
+        isolated: true,
       }
     }
-    return false
+    return {
+      pidPath: getPidPath(),
+      lockPath: `${getPidPath()}.lock`,
+      legacyPidPaths: [getLegacyDaemonPidPath()],
+      legacySocketPaths: [getLegacyDaemonSocketPath()],
+      isolated: false,
+    }
+  }
+
+  private ensureSocketParent(): void {
+    const paths = this.getOwnershipPaths()
+    const dirs = new Set<string>()
+    if (process.platform !== "win32") dirs.add(dirname(resolve(this.pipePath)))
+    else dirs.add(dirname(resolve(paths.pidPath)))
+    dirs.add(dirname(resolve(paths.pidPath)))
+    dirs.add(dirname(resolve(paths.lockPath)))
+    for (const dir of dirs) {
+      const existed = existsSync(dir)
+      if (!existed) {
+        mkdirSync(dir, { recursive: true, mode: 0o700 })
+        try { chmodSync(dir, 0o700) } catch { /* best-effort */ }
+      }
+    }
+  }
+
+  private readLivePidFile(pidPath: string): string | null {
+    try {
+      if (!existsSync(pidPath)) return null
+      const raw = readFileSync(pidPath, "utf-8").trim()
+      const pid = parseInt(raw, 10)
+      if (Number.isInteger(pid) && pid > 0 && pid !== process.pid && isPidAlive(pid)) {
+        return `PID ${pid} (${pidPath})`
+      }
+    } catch {
+      // ignore unreadable/stale pid file
+    }
+    return null
+  }
+
+  private async findLiveLegacyDaemon(pidPaths: string[], socketPaths: string[]): Promise<string | null> {
+    for (const pidPath of pidPaths) {
+      const live = this.readLivePidFile(pidPath)
+      if (live) return live
+    }
+    for (const socketPath of socketPaths) {
+      if (!existsSync(socketPath)) continue
+      const probe = await probeDaemonIpc(socketPath, 300)
+      if (probe !== "stale") return `IPC socket ${socketPath}`
+    }
+    return null
+  }
+
+  private async reclaimStaleLock(lockPath: string, expected: Record<string, any> | null): Promise<void> {
+    const reclaimPath = `${lockPath}.reclaim`
+    const gotReclaim = createLockAtomically(reclaimPath, {
+      pid: process.pid,
+      instanceId: this.instanceId,
+      targetInstanceId: expected?.instanceId ?? null,
+      startedAt: Date.now(),
+    })
+    if (!gotReclaim) {
+      const rec = readLockRecord(reclaimPath)
+      const recPid = typeof rec?.pid === "number" ? rec.pid : NaN
+      if (Number.isInteger(recPid) && recPid > 0 && !isPidAlive(recPid)) {
+        try { unlinkSync(reclaimPath) } catch {}
+      }
+      await delay(15)
+      return
+    }
+    try {
+      const again = readLockRecord(lockPath)
+      const sameOwner =
+        (again?.instanceId ?? null) === (expected?.instanceId ?? null) &&
+        (again?.pid ?? null) === (expected?.pid ?? null)
+      if (sameOwner) {
+        try { unlinkSync(lockPath) } catch {}
+      }
+    } finally {
+      const rec = readLockRecord(reclaimPath)
+      if (rec?.instanceId === this.instanceId) {
+        try { unlinkSync(reclaimPath) } catch {}
+      }
+    }
+  }
+
+  private async acquireOwnership(): Promise<void> {
+    const paths = this.getOwnershipPaths()
+    if (!paths.isolated) {
+      const legacyLive = await this.findLiveLegacyDaemon(paths.legacyPidPaths, paths.legacySocketPaths)
+      if (legacyLive) {
+        throw new Error(`Daemon already running (${legacyLive}). Use the existing daemon instead of starting a new one.`)
+      }
+    }
+    const existingPidFile = this.readLivePidFile(paths.pidPath)
+    if (existingPidFile) {
+      throw new Error(`Daemon already running (${existingPidFile}). Use the existing daemon instead of starting a new one.`)
+    }
+
+    await this.acquireLockFile(paths.lockPath, async existing => {
+      // Before replacing an endpoint lock, preserve a live/uncertain socket
+      // or legacy owner. Data locks are tied to PID liveness: a different
+      // instance may have since taken over the previous owner's endpoint.
+      const socketToProbe = typeof existing?.socketPath === "string" && existing.socketPath
+        ? existing.socketPath
+        : this.pipePath
+      const probe = await probeDaemonIpc(socketToProbe, 400)
+      if (probe !== "stale") {
+        throw new Error("Daemon already running. Use the existing daemon instead of starting a new one.")
+      }
+      const livePid = this.readLivePidFile(paths.pidPath) ||
+        (!paths.isolated ? this.readLivePidFile(getLegacyDaemonPidPath()) : null)
+      if (livePid) {
+        throw new Error(`Daemon already running (${livePid}). Use the existing daemon instead of starting a new one.`)
+      }
+    })
+    this.ownership = paths
+  }
+
+  private async acquireLockFile(
+    lockPath: string,
+    checkEndpoint?: (existing: Record<string, any> | null) => Promise<void>,
+  ): Promise<void> {
+    const deadline = Date.now() + DAEMON_OWNERSHIP_WAIT_MS
+    while (Date.now() < deadline) {
+      const record = {
+        pid: process.pid,
+        instanceId: this.instanceId,
+        socketPath: this.pipePath,
+        startedAt: Date.now(),
+      }
+      if (createLockAtomically(lockPath, record)) return
+      const existing = readLockRecord(lockPath)
+      const pid = existing?.pid
+      if (!Number.isInteger(pid) || pid <= 0) {
+        // The exclusive-create fallback may still be writing its record.
+        await delay(15)
+        continue
+      }
+      if (isPidAlive(pid)) {
+        const resource = checkEndpoint ? "IPC endpoint" : "scheduler data directory"
+        throw new Error(`Daemon already running (${resource} is owned).`)
+      }
+      await checkEndpoint?.(existing)
+      await this.reclaimStaleLock(lockPath, existing)
+    }
+    throw new Error("Timed out waiting for daemon startup ownership lock")
   }
 
   private writePid(): void {
+    const own = this.ownership
+    if (!own) throw new Error("Cannot write PID before acquiring daemon ownership")
+    const tmpPath = `${own.pidPath}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`
     try {
-      writeFileSync(getPidPath(), String(process.pid), "utf-8")
-    } catch {
-      // non-fatal
+      writeFileSync(tmpPath, String(process.pid), { mode: 0o600 })
+      renameSync(tmpPath, own.pidPath)
+      this.pidWritten = true
+    } catch (err) {
+      try { unlinkSync(tmpPath) } catch {}
+      throw err
     }
   }
 
-  private removePid(): void {
-    for (const pidPath of getPidPathCandidates()) {
+  private cleanupOwnership(): void {
+    const own = this.ownership
+    if (!own) return
+    if (this.pidWritten) {
       try {
-        if (!existsSync(pidPath)) continue
-        const content = readFileSync(pidPath, "utf-8").trim()
-        const recordedPid = parseInt(content, 10)
-        // Only delete if PID matches current process to avoid removing another daemon's PID file
-        if (recordedPid === process.pid) {
-          unlinkSync(pidPath)
+        if (parseInt(readFileSync(own.pidPath, "utf-8").trim(), 10) === process.pid) {
+          unlinkSync(own.pidPath)
         }
-      } catch {
-        // ignore
+      } catch { /* best-effort */ }
+    }
+    for (const lockPath of [this.dataLockPath, own.lockPath]) {
+      if (lockPath && readLockRecord(lockPath)?.instanceId === this.instanceId) {
+        try { unlinkSync(lockPath) } catch {}
       }
     }
+    this.dataLockPath = null
+    this.ownership = null
+    this.pidWritten = false
+  }
+
+  private async cleanupFailedStart(): Promise<void> {
+    if (this.idleSweeper) {
+      clearInterval(this.idleSweeper)
+      this.idleSweeper = null
+    }
+    process.off("SIGTERM", this.signalShutdownHandler)
+    process.off("SIGINT", this.signalShutdownHandler)
+    if (process.platform === "win32") process.off("SIGHUP", this.signalShutdownHandler)
+    if (this.server) {
+      try {
+        await new Promise<void>((resolveClose) => this.server!.close(() => resolveClose()))
+      } catch { /* ignore */ }
+      this.server = null
+    }
+    if (this.schedulerCreatedByDaemon && this.schedulerInstance) {
+      try { this.schedulerInstance.dispose() } catch { /* best-effort */ }
+      this.schedulerInstance = undefined
+      this.schedulerCreatedByDaemon = false
+    }
+    this.cleanupOwnership()
   }
 
   private restartReplacement(): void {
@@ -1641,7 +2180,7 @@ Options:
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && existsSync(process.argv[1]) && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   main().catch((err) => {
     console.error(`[daemon] fatal: ${err.message}`)
     process.exit(1)

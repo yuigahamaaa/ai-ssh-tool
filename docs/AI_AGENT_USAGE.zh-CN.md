@@ -79,7 +79,7 @@ profile 可以提供默认值，单独一跳可以覆盖它：
 - `data`：该工具的主要结构化结果。
 - `agentGuidance`：给 AI 的下一步建议。排队、等待超时、输出截断时必须优先遵守。
 
-兼容说明：`ssh_exec` / `ssh_schedule` 仍会把 `action`、`taskId`、`result` 等调度字段保留在顶层，旧提示词可以继续读；新提示词优先读 `data` 和 `agentGuidance`。
+默认保留顶层调度字段。设置 MCP 服务环境变量 `SSH_TOOL_MCP_RESPONSE=compact` 后，从 `data` 读取调度结果、从 `agentGuidance` 读取操作提示。队列列表不再带命令和输出预览，正文与日志只需读取一次。只查进度用 `ssh_exec_status` 的 `mode=status`，需要诊断用 `tail`，确需完整可用日志再用 `full`。长任务优先使用 `ssh_wait_task`，等待超时不重派。
 
 ## 推荐工作流
 

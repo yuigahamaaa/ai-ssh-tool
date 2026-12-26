@@ -1,4 +1,4 @@
-import type { CwdSource, CwdState, ScheduleDecision, ScheduledTask, TaskOutputResult } from "./scheduler/types.js"
+import type { CwdSource, CwdState, QueueStatus, ScheduleDecision, ScheduledTask, ScheduledTaskSummary, TaskOutputResult } from "./scheduler/types.js"
 
 export type McpResponseKind =
   | "schedule_decision"
@@ -92,10 +92,12 @@ function looksLongRunning(taskLike: { command?: string; classification?: { inten
 export function guidanceForScheduleDecision(decision: ScheduleDecision): string[] {
   const guidance: string[] = []
 
-  if (decision.action === "queued") {
-    guidance.push("Task was queued. Do not immediately resubmit the same command. Continue unrelated read/search/planning work, then call ssh_queue_status or ssh_wait_task with this taskId.")
+  if (decision.status === "unknown" || decision.status === "stale") {
+    guidance.push("Outcome unknown. Do not rerun. Check this taskId with ssh_exec_status and verify remote state.")
+  } else if (decision.action === "queued") {
+    guidance.push("Queued. Do not immediately resubmit. Use ssh_wait_task with this taskId.")
   } else if (decision.waitTimedOut) {
-    guidance.push("The foreground wait timed out but the task is still registered. Use ssh_exec_status with taskId to check status/output instead of rerunning the command.")
+    guidance.push("Wait timed out. Do not rerun. Use ssh_exec_status with this taskId.")
     if (looksLongRunning(decision)) {
       guidance.push("This looks like a long-running server/watch/log command. For future runs, start it with ssh_exec_background first, then monitor it with ssh_exec_status.")
     }
@@ -108,8 +110,10 @@ export function guidanceForScheduleDecision(decision: ScheduleDecision): string[
   }
 
   const result = decision.result
-  if (result?.truncated) {
-    guidance.push(`Returned stdout/stderr are tails only. Read full output from stdoutPath=${result.stdoutPath} and stderrPath=${result.stderrPath}, or call ssh_exec_status with mode=full when this task is still tracked.`)
+  if (result?.outputIncomplete) {
+    guidance.push("Some output could not be saved. The output files may be incomplete.")
+  } else if (result?.truncated) {
+    guidance.push("Tail only. Use ssh_exec_status mode=full or read stdoutPath/stderrPath.")
   }
 
   if (decision.cwdState?.source === "virtual") {
@@ -127,15 +131,17 @@ export function guidanceForTaskStatus(task: ScheduledTask, output?: TaskOutputRe
   } else if (task.status === "running") {
     guidance.push("Task is still running. Do not resubmit the command; call ssh_exec_status or ssh_wait_task later.")
   } else if (task.status === "completed") {
-    guidance.push("Task completed. Use output.stdout/output.stderr below; if truncated, read stdoutPath/stderrPath for full logs.")
+    guidance.push("Task completed.")
   } else if (task.status === "failed" || task.status === "timeout") {
     guidance.push("Task finished unsuccessfully. Inspect output.stderr/output.stdout and full output files before deciding whether to rerun.")
   } else if (task.status === "cancelled" || task.status === "stale") {
     guidance.push("Task is no longer active. Check reason/status before submitting replacement work.")
   }
 
-  if (output?.truncated) {
-    guidance.push(`Output is truncated inline. Read stdoutPath=${output.stdoutPath} and stderrPath=${output.stderrPath} for full logs.`)
+  if (task.outputIncomplete || output?.outputIncomplete) {
+    guidance.push("Some output could not be saved. The output files may be incomplete.")
+  } else if (output?.truncated) {
+    guidance.push("Output is truncated inline. Read stdoutPath/stderrPath.")
   }
 
   if (task.cwdSource === "virtual") {
@@ -215,6 +221,100 @@ export function scheduleDecisionEnvelope(decision: ScheduleDecision): ScheduleDe
   }
 }
 
-export function jsonText(data: unknown): string {
-  return JSON.stringify(data, null, 2)
+/** Use this projection only at the MCP wire boundary. The scheduler retains
+ * complete task state and output. Never filter arbitrary user JSON by key. */
+export function statusSummary(task: ScheduledTask) {
+  const { id, status, exitCode, signal, startedAt, finishedAt, queuePosition,
+    decisionReason, persistenceError, outputIncomplete, stdoutBytes, stderrBytes, effectiveCwd, cwdSource, pid } = task
+  return { id, status, exitCode, signal, startedAt, finishedAt, queuePosition,
+    decisionReason, persistenceError, outputIncomplete, stdoutBytes, stderrBytes, effectiveCwd, cwdSource, pid }
+}
+
+function briefTask(task: ScheduledTaskSummary) {
+  const { id, hostId, agentId, status, startedAt, classification } = task
+  return { id, hostId, agentId, status, startedAt, intent: classification?.intent, cost: classification?.cost }
+}
+
+function briefQueue(queue: QueueStatus & { events?: unknown[] }) {
+  const { running, queued, recent, events, ...meta } = queue
+  return { ...meta, running: running.map(briefTask), queued: queued.map(briefTask),
+    recent: recent.map(briefTask), eventsOmitted: events?.length || undefined }
+}
+
+const PREVIEW_BYTES = 6144
+
+function tail(text: string): string {
+  if (Buffer.byteLength(text) <= PREVIEW_BYTES) return text
+  const bytes = Buffer.from(text)
+  let start = bytes.length - PREVIEW_BYTES
+  while ((bytes[start] & 0xc0) === 0x80) start++
+  return bytes.toString("utf8", start)
+}
+
+function preview<T extends { stdout: string; stderr: string }>(output: T, guidance: string[]): T {
+  const stdout = tail(output.stdout)
+  const stderr = tail(output.stderr)
+  if (stdout === output.stdout && stderr === output.stderr) return output
+  if (!guidance.some(g => g.includes("mode=full"))) {
+    guidance.push("Tail only. Use ssh_exec_status mode=full or read stdoutPath/stderrPath.")
+  }
+  return { ...output, stdout, stderr, truncated: true,
+    ...(stdout !== output.stdout && { stdoutTruncated: true }),
+    ...(stderr !== output.stderr && { stderrTruncated: true }) }
+}
+
+function briefDecision(decision: ScheduleDecision, guidance: string[]) {
+  const { blockers, result, ...rest } = decision
+  return { ...rest, blockers: blockers?.map(briefTask),
+    result: result && decision.taskId ? preview(result, guidance) : result }
+}
+
+function compactEnvelope(envelope: McpEnvelope<unknown>, full: boolean) {
+  const { ok, kind, data } = envelope
+  if (!ok || !data) return envelope
+  const agentGuidance = [...envelope.agentGuidance]
+  switch (kind) {
+    case "schedule_decision":
+      // Legacy top-level aliases duplicate the entire result, including stdout.
+      return { ok, kind, data: briefDecision(data as ScheduleDecision, agentGuidance), agentGuidance }
+    case "command_result": {
+      const recipe = data as { run?: { decision?: ScheduleDecision } }
+      if (!recipe.run?.decision) return envelope
+      const decision = briefDecision(recipe.run.decision, agentGuidance)
+      return { ...envelope, data: { ...recipe, run: { ...recipe.run, decision } }, agentGuidance }
+    }
+    case "task_status":
+    case "wait_result": {
+      const { task, output, ...rest } = data as TaskStatusPayload | WaitTaskPayload
+      // Keep tails as a fallback if fetching a finished task's output failed.
+      if (!output && task.status !== "queued" && task.status !== "running") return envelope
+      return { ...envelope, data: { ...rest, task: statusSummary(task),
+        output: output && !full ? preview(output, agentGuidance) : output }, agentGuidance }
+    }
+    case "queue_status":
+      return { ...envelope, data: briefQueue(data as QueueStatus) }
+    case "host_load": {
+      const info = data as { scheduler?: QueueStatus | { error: string } }
+      if (!info.scheduler || "error" in info.scheduler) return envelope
+      return { ...envelope, data: { ...info, scheduler: briefQueue(info.scheduler) } }
+    }
+    case "file_result": {
+      const { raw, agentGuidance: nested, ...fields } = data as Record<string, unknown>
+      if (typeof fields.content === "string" && raw === fields.content) {
+        return { ...envelope, data: fields, agentGuidance: agentGuidance.length ? agentGuidance : nested ?? [] }
+      }
+      // Keep raw if parsing failed or produced a partial result.
+      const records = fields.matches ?? fields.results ?? fields.entries
+      if (!fields.truncated && Array.isArray(records) && records.length && typeof raw === "string"
+          && raw.split(/\r?\n/).filter(Boolean).length === records.length) {
+        return { ...envelope, data: fields }
+      }
+      return envelope
+    }
+    default: return envelope
+  }
+}
+
+export function jsonText(envelope: McpEnvelope<unknown>, compact = process.env.SSH_TOOL_MCP_RESPONSE === "compact", full = false): string {
+  return JSON.stringify(compact ? compactEnvelope(envelope, full) : envelope)
 }
