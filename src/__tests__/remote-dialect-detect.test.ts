@@ -125,6 +125,18 @@ describe("probeAndDetect", () => {
     assert.equal(d.sub, "gnu")
   })
 
+  it("checks stat capability on Linux with an unfamiliar version banner", async () => {
+    for (const [text, expected] of [["0\t666\n", "gnu"], ["0\\t666\n", undefined]] as const) {
+      const commands: string[] = []
+      const client = createProbeClient([
+        { out: "__A__%OS%__B__ :OS __C__" }, { out: "Linux\n" },
+        { out: "stat 1.0" }, { out: text },
+      ], commands)
+      assert.equal((await probeAndDetect(client)).sub, expected)
+      assert.equal(commands.at(-1), "LC_ALL=C stat -c '%s\t%a' -- /dev/null")
+    }
+  })
+
   it("falls back to posix when the probe never responds (timeout)", async () => {
     const d = await probeAndDetect(createTimeoutClient(), 20)
     assert.equal(d.kind, "posix")

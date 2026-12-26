@@ -73,6 +73,12 @@ export async function probeAndDetect(client: Client, timeoutMs = 2000): Promise<
       const stat = await rawExec(client, "LC_ALL=C stat --version", timeoutMs)
       if (stat.code === 0 && /GNU coreutils/i.test(stat.stdout)) detected.sub = "gnu"
       else if (/BusyBox/i.test(stat.stdout + stat.stderr)) detected.sub = "busybox"
+      else {
+        // Linux distributions can ship a GNU-compatible stat with a different
+        // version banner. Verify the format and separator we actually use.
+        const format = await rawExec(client, "LC_ALL=C stat -c '%s\t%a' -- /dev/null", timeoutMs)
+        if (format.code === 0 && /^0\t[0-7]{3,4}$/.test(format.stdout.trim())) detected.sub = "gnu"
+      }
     }
   } else {
     const ps = await rawExec(client, 'powershell -NoProfile -Command "exit 0"', timeoutMs)

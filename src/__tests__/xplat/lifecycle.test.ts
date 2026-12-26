@@ -96,7 +96,9 @@ describe("xplat cwd + background/kill lifecycle", () => {
       const resolved = await resolveRemoteCwd(client, dir, undefined, sessionKey)
       assert.ok(dialect.isValidAbsPath(resolved), `resolved=${resolved}`)
 
-      const pwdCmd = dialect.kind === "posix" ? "pwd -P" : "(Get-Location).Path"
+      // Use a plain read-only command through the normal scheduler. The
+      // compound expression (Get-Location).Path would require confirmation.
+      const pwdCmd = dialect.kind === "posix" ? "pwd -P" : "Write-Output $PWD.Path"
       const pwd = await remoteExec(client, pwdCmd, { cwd: dir, sessionKey, timeout: 15000 })
       assert.equal(pwd.code, 0, pwd.stderr)
       assert.equal(pwd.stdout.replace(/\r?\n$/, ""), resolved)
