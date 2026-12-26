@@ -95,7 +95,7 @@ export function buildReadFileContentCommand(path: string, offset = 0, limit = DE
   if (opts?.kind === "powershell") {
     const q = psQuote(path)
     const joinFmt = '"`n"'
-    return `$lines=Get-Content -LiteralPath ${q}; if($lines.Count -ge ${startLine}){ $lines[(${startLine}-1)..([Math]::Min(${endLine},$lines.Count)-1)] -join ${joinFmt} }`
+    return `$lines=@(Get-Content -LiteralPath ${q} -Encoding UTF8); if($lines.Count -ge ${startLine}){ $lines[(${startLine}-1)..([Math]::Min(${endLine},$lines.Count)-1)] -join ${joinFmt} }`
   }
   if (opts?.strict) {
     return `sed -n '${startLine},${endLine}p' ${shellQuote(path)} | dd bs=1 count=${MAX_READ_FILE_BYTES + 1} 2>/dev/null`
@@ -239,11 +239,11 @@ export function buildStatCommand(path: string, opts?: BuildCommandOptions): stri
     const fmt = '"{0}`t{1}`t{2}`t{3}`t{4}`t{5}`t{6}"'
     return `$i=Get-Item -LiteralPath ${q} -ErrorAction SilentlyContinue; if(-not $i){exit 1}; $t=if($i.PSIsContainer){'directory'}else{'file'}; $mt=[int][double]$i.LastWriteTime.ToUniversalTime().Subtract([datetime]'1970-01-01').TotalSeconds; ${fmt} -f $t,$i.Length,'0','','',$mt,$i.FullName`
   }
-  return `stat -c '%F\\t%s\\t%a\\t%U\\t%G\\t%Y\\t%n' ${shellQuote(path)}`
+  return `LC_ALL=C stat -c '%F\t%s\t%a\t%U\t%G\t%Y\t%n' -- ${shellQuote(path)}`
 }
 
 export function buildStatFallbackCommand(path: string): string {
-  return `sh -c 'out=$(ls -ldn "$1" 2>/dev/null) || exit 1; set -- $out; mode=$1; size=$5; type=other; case "$mode" in d*) type=directory ;; l*) type=symlink ;; -*) type=file ;; esac; printf "%s\\t%s\\t%s\\t%s\\t%s\\t0\\t%s\\n" "$type" "$size" "$mode" "$3" "$4" "$1"' sh ${shellQuote(path)}`
+  return `sh -c 'path=$1; out=$(ls -ldn "$path" 2>/dev/null) || exit 1; set -- $out; mode=$1; size=$5; type=other; case "$mode" in d*) type=directory ;; l*) type=symlink ;; -*) type=file ;; esac; printf "%s\\t%s\\t%s\\t%s\\t%s\\t0\\t%s\\n" "$type" "$size" "$mode" "$3" "$4" "$path"' sh ${shellQuote(path)}`
 }
 
 export function parseStatOutput(raw: string): StatResult {
@@ -283,7 +283,8 @@ export function buildGrepCommand(params: GrepCommandParams, opts?: BuildCommandO
   if (opts?.kind === "powershell") {
     const caseOpt = params.caseInsensitive ? "" : " -CaseSensitive"
     const fmt = '"{0}:{1}:{2}"'
-    return `Select-String -Path ${psQuote(params.path)} -Pattern ${psQuote(params.pattern)} -Recurse${caseOpt} -ErrorAction SilentlyContinue | ForEach-Object { ${fmt} -f $_.Path,$_.LineNumber,$_.Line }`
+    const globFilter = params.glob ? ` | Where-Object { $_.Name -like ${psQuote(params.glob)} }` : ""
+    return `$item=Get-Item -LiteralPath ${psQuote(params.path)}; & { if ($item.PSIsContainer) { Get-ChildItem -LiteralPath $item.FullName -File -Recurse } else { $item } }${globFilter} | ForEach-Object { Select-String -LiteralPath $_.FullName -Pattern ${psQuote(params.pattern)} -Encoding UTF8${caseOpt} -ErrorAction SilentlyContinue } | ForEach-Object { ${fmt} -f $_.Path,$_.LineNumber,$_.Line }`
   }
   let cmd = "grep -RInIZ"
   if (params.caseInsensitive) cmd += "i"

@@ -12,6 +12,12 @@ import { readFileSync } from "node:fs"
 import { createConnection } from "node:net"
 import ssh2 from "ssh2"
 import { createStableEd25519KeyPair } from "../ssh-test-key.js"
+import { execRemote } from "../../remote-shell.js"
+import { getDialect } from "../../remote-dialect/index.js"
+import { psQuote } from "../../remote-dialect/powershell.js"
+import { shellQuote } from "../../shell-quote.js"
+import { win32 } from "node:path"
+import { randomUUID } from "node:crypto"
 
 export interface XplatConfig {
   host: string
@@ -72,6 +78,38 @@ export async function connectXplat(conf: XplatConfig): Promise<ssh2.Client> {
       hostVerifier: () => true,
     })
   })
+}
+
+export async function connectXplatFixture(conf: XplatConfig): Promise<{ client: ssh2.Client } | { skipReason: string }> {
+  try {
+    if (!(await isReachable(conf.host, conf.port))) {
+      throw new Error(`no sshd listening at ${conf.host}:${conf.port}`)
+    }
+    return { client: await connectXplat(conf) }
+  } catch (error) {
+    const message = `cannot connect to ${conf.host}:${conf.port}: ${(error as Error).message}`
+    if (process.env.CI === "true") throw new Error(message, { cause: error })
+    return { skipReason: message }
+  }
+}
+
+export async function remoteFixturePath(client: ssh2.Client, sessionKey: string, prefix: string): Promise<string> {
+  const name = `xplat-${prefix}-${randomUUID()}`
+  const dialect = getDialect(sessionKey)
+  if (dialect.kind === "posix") return `/tmp/${name}`
+  const result = await execRemote(client, "$env:TEMP", { timeout: 15000, sessionKey })
+  const temp = result.stdout.trim()
+  if (result.code !== 0 || !dialect.isValidAbsPath(temp)) {
+    throw new Error(`remote TEMP is unavailable: ${result.stderr || JSON.stringify(temp)}`)
+  }
+  return win32.join(temp, name)
+}
+
+export async function removeRemoteFixture(client: ssh2.Client, sessionKey: string, path: string): Promise<void> {
+  const command = getDialect(sessionKey).kind === "posix"
+    ? `rm -rf -- ${shellQuote(path)}`
+    : `Remove-Item -Recurse -Force -LiteralPath ${psQuote(path)} -ErrorAction SilentlyContinue`
+  await execRemote(client, command, { timeout: 15000, sessionKey })
 }
 
 export async function closeXplat(client: ssh2.Client): Promise<void> {

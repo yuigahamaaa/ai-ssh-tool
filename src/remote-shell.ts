@@ -79,7 +79,7 @@ export async function resolveRemoteCwd(
   if (dialect.kind === "posix") {
     command = `${baseCwd ? `cd ${shellQuote(baseCwd)} && ` : ""}cd ${shellQuote(path)} && pwd -P`
   } else if (dialect.kind === "powershell") {
-    command = `${baseCwd ? `Set-Location -LiteralPath ${psQuote(baseCwd)}; ` : ""}Set-Location -LiteralPath ${psQuote(path)}; (Get-Location).Path`
+    command = `${baseCwd ? `Set-Location -LiteralPath ${psQuote(baseCwd)} -ErrorAction Stop; ` : ""}Set-Location -LiteralPath ${psQuote(path)} -ErrorAction Stop; (Get-Location).Path`
   } else {
     command = `${baseCwd ? `cd /d "${baseCwd}" && ` : ""}cd /d "${path}" && cd`
   }

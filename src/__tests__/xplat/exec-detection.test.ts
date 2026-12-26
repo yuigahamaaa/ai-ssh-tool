@@ -14,7 +14,7 @@ import { execRemote } from "../../remote-shell.js"
 import { probeAndDetect, clearDialectCache, getDialect } from "../../remote-dialect/index.js"
 import { putCachedDialect } from "../../remote-dialect/cache.js"
 import type { DetectedDialect } from "../../remote-dialect/detect.js"
-import { xplatConfig, connectXplat, isReachable, sessionKeyFor, closeXplat } from "./helpers.js"
+import { xplatConfig, connectXplatFixture, sessionKeyFor, closeXplat } from "./helpers.js"
 import type ssh2 from "ssh2"
 
 describe("xplat detection + exec round-trip", () => {
@@ -25,16 +25,12 @@ describe("xplat detection + exec round-trip", () => {
   let skipReason: string | undefined
 
   before(async () => {
-    if (!(await isReachable(conf.host, conf.port))) {
-      skipReason = `no sshd listening at ${conf.host}:${conf.port}`
+    const connection = await connectXplatFixture(conf)
+    if ("skipReason" in connection) {
+      skipReason = connection.skipReason
       return
     }
-    try {
-      client = await connectXplat(conf)
-    } catch (e) {
-      skipReason = `cannot authenticate to ${conf.host}:${conf.port}: ${(e as Error).message}`
-      return
-    }
+    client = connection.client
     sessionKey = sessionKeyFor(conf)
     detected = await probeAndDetect(client)
     putCachedDialect(sessionKey, detected)
@@ -95,5 +91,13 @@ describe("xplat detection + exec round-trip", () => {
     const result = await execRemote(client, cmd, { timeout: 15000, sessionKey })
     assert.equal(result.code, 0)
     assert.equal(result.stdout.replace(/\r?\n$/, ""), dialect.kind === "posix" ? "/tmp/a b" : "C:/a b")
+  })
+
+  it("preserves a nonzero command outcome through the wrapper", async (t) => {
+    if (skipReason) return t.skip(skipReason)
+    assert.ok(client && detected)
+    const command = getDialect(sessionKey).kind === "posix" ? "exit 7" : "cmd.exe /c exit 7"
+    const result = await execRemote(client, command, { timeout: 15000, sessionKey })
+    assert.ok(result.code === 7 || (detected.kind === "powershell" && result.code === 1), JSON.stringify(result))
   })
 })

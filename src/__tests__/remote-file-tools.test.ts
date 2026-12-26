@@ -66,6 +66,8 @@ describe("remote file tool command builders", () => {
     assert.ok(cmd.includes("Select-String"), cmd)
     assert.ok(cmd.includes("'/x'"), cmd)
     assert.ok(cmd.includes("-CaseSensitive"), cmd)
+    assert.match(cmd, /Get-ChildItem -LiteralPath .* -File -Recurse/)
+    assert.match(cmd, /Select-String -LiteralPath [^|]+-Encoding UTF8[^|]+/)
   })
 
   it("builds a PowerShell find command when kind is powershell", () => {
@@ -88,10 +90,10 @@ describe("remote file tool command builders", () => {
     assert.ok(cmd.includes("dd bs=1 count=1048577"), cmd)
   })
 
-  it("keeps posix builders byte-identical without a kind", () => {
+  it("uses literal field separators in GNU stat output", () => {
     assert.equal(
       buildStatCommand("/x/y"),
-      "stat -c '%F\\t%s\\t%a\\t%U\\t%G\\t%Y\\t%n' '/x/y'",
+      "LC_ALL=C stat -c '%F\t%s\t%a\t%U\t%G\t%Y\t%n' -- '/x/y'",
     )
     assert.equal(
       buildListDirCommand("/x/y", false),

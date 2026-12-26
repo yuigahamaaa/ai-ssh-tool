@@ -15,14 +15,16 @@ describe("powershellDialect", () => {
   it("buildExec wraps via -EncodedCommand and decodes to the exact PS source", () => {
     const script = decodePS(powershellDialect.buildExec("echo ok"))
     assert.ok(script.includes('[Console]::Error.WriteLine("SSH_TOOL_PID:$PID")'))
-    assert.ok(script.includes("Invoke-Expression -Command 'echo ok'"))
+    assert.ok(script.includes("Invoke-Expression -Command 'echo ok\n"))
+    assert.match(script, /UTF8Encoding/)
+    assert.match(script, /exit \$LASTEXITCODE/)
   })
 
   it("preserves quotes, backslashes, pipes and $ inside the user command", () => {
     const cmd = `Get-ChildItem 'C:\\Program Files' | Where-Object { $_.Name -like "*.log" }`
     const script = decodePS(powershellDialect.buildExec(cmd))
     // 反斜杠/管道/$/双引号原样保留；单引号按 PS 规则双写（''），这是唯一转换。
-    const expected = `Invoke-Expression -Command '${cmd.replace(/'/g, "''")}'`
+    const expected = `Invoke-Expression -Command '${cmd.replace(/'/g, "''")}\n`
     assert.ok(script.includes(expected))
   })
 
@@ -38,7 +40,7 @@ describe("powershellDialect", () => {
   it("escapes single quotes in values and commands by doubling them", () => {
     const script = decodePS(powershellDialect.buildExec("echo it's", { env: { K: "a'b" } }))
     assert.ok(script.includes(`$env:K = 'a''b'`))
-    assert.ok(script.includes(`Invoke-Expression -Command 'echo it''s'`))
+    assert.ok(script.includes(`Invoke-Expression -Command 'echo it''s\n`))
   })
 
   it("buildKill stops a single process and taskkills a tree", () => {
@@ -55,6 +57,8 @@ describe("powershellDialect", () => {
     assert.ok(script.includes("-WindowStyle Hidden"))
     assert.ok(script.includes("-PassThru"))
     assert.ok(script.includes("SSH_TOOL_PID"))
+    assert.ok(script.indexOf("SSH_TOOL_PID") < script.indexOf("$p.WaitForExit()"))
+    assert.match(script, /exit \$p.ExitCode/)
   })
 
   it("pidMarkerPattern captures the $PID marker", () => {

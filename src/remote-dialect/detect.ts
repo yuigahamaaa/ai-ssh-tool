@@ -10,13 +10,14 @@ export interface DetectedDialect {
 }
 
 /** 三态探针：必须不经任何 wrapper 直接交给远端默认 shell。 */
-export const PROBE_COMMAND = "echo __A__%OS%__B__$env:OS__C__"
+// The separate argument ends the PowerShell variable name without using
+// braced syntax that a POSIX shell would interpret as a bad substitution.
+export const PROBE_COMMAND = "echo __A__%OS%__B__ $env:OS __C__"
 
 export function classifyProbeOutput(output: string): DialectKind {
-  // cmd 展开了 %OS% 但留下 $env:OS 字面量
-  if (output.includes("$env:OS")) return "cmd"
-  // PowerShell 展开了 $env:OS（__B__Windows_NT__C__）但留下 %OS% 字面量
-  if (output.includes("__B__Windows_NT__C__")) return "powershell"
+  // PowerShell writes each echo argument on its own line.
+  if (/^__A__Windows_NT__B__\s+\$env:OS\s+__C__$/im.test(output)) return "cmd"
+  if (/^__A__%OS%__B__\s+Windows_NT\s+__C__$/im.test(output)) return "powershell"
   // 两端标记都在、无展开 → posix
   if (/__A__.*__B__.*__C__/.test(output)) return "posix"
   // 输出畸形（受限 shell 等）→ 保守回退 posix
@@ -69,8 +70,9 @@ export async function probeAndDetect(client: Client, timeoutMs = 2000): Promise<
     if (u.startsWith("Darwin")) detected.sub = "darwin"
     else if (u.includes("BSD")) detected.sub = "bsd"
     else if (u.startsWith("Linux")) {
-      const busybox = await rawExec(client, "busybox 2>&1 || true", timeoutMs)
-      detected.sub = /BusyBox/i.test(busybox.stdout + busybox.stderr) ? "busybox" : "gnu"
+      const stat = await rawExec(client, "LC_ALL=C stat --version", timeoutMs)
+      if (stat.code === 0 && /GNU coreutils/i.test(stat.stdout)) detected.sub = "gnu"
+      else if (/BusyBox/i.test(stat.stdout + stat.stderr)) detected.sub = "busybox"
     }
   } else {
     const ps = await rawExec(client, 'powershell -NoProfile -Command "exit 0"', timeoutMs)

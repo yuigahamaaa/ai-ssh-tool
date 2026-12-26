@@ -8,7 +8,7 @@
 import { describe, it, before, after } from "node:test"
 import assert from "node:assert/strict"
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs"
-import { join, basename, relative } from "node:path"
+import { join, posix, relative, win32 } from "node:path"
 import { tmpdir } from "node:os"
 import { execRemote } from "../../remote-shell.js"
 import { probeAndDetect, clearDialectCache, getDialect } from "../../remote-dialect/index.js"
@@ -17,7 +17,7 @@ import { createRemoteTools } from "../../remote-tools.js"
 import { uploadFolder, downloadFolder } from "../../file-transfer.js"
 import { buildExistsCommand } from "../../mcp-server.js"
 import type { DetectedDialect } from "../../remote-dialect/detect.js"
-import { xplatConfig, connectXplat, isReachable, sessionKeyFor, closeXplat } from "./helpers.js"
+import { xplatConfig, connectXplatFixture, sessionKeyFor, closeXplat, remoteFixturePath, removeRemoteFixture } from "./helpers.js"
 import type ssh2 from "ssh2"
 
 /** 递归收集 相对路径 → Buffer。 */
@@ -45,17 +45,13 @@ describe("xplat folder transfer + file tools", () => {
   let srcDir = ""
   let remoteDir = ""
 
-  before(async (t) => {
-    if (!(await isReachable(conf.host, conf.port))) {
-      skipReason = `no sshd listening at ${conf.host}:${conf.port}`
+  before(async () => {
+    const connection = await connectXplatFixture(conf)
+    if ("skipReason" in connection) {
+      skipReason = connection.skipReason
       return
     }
-    try {
-      client = await connectXplat(conf)
-    } catch (e) {
-      skipReason = `cannot authenticate to ${conf.host}:${conf.port}: ${(e as Error).message}`
-      return
-    }
+    client = connection.client
     sessionKey = sessionKeyFor(conf)
     detected = await probeAndDetect(client)
     putCachedDialect(sessionKey, detected)
@@ -66,18 +62,17 @@ describe("xplat folder transfer + file tools", () => {
     writeFileSync(join(srcDir, "a.txt"), "line1\nline2 中文 needle\n")
     writeFileSync(join(srcDir, "sub", "b c.txt"), "file with space\n")
     writeFileSync(join(srcDir, "sub", "nested", "d.bin"), Buffer.from([0, 1, 2, 3, 255, 254]))
-    remoteDir = getDialect(sessionKey).kind === "posix"
-      ? `/tmp/xplat-folder-${Date.now().toString(36)}`
-      : `${process.env.TEMP ?? "C:\\Windows\\Temp"}\\xplat-folder-${Date.now().toString(36)}`
+    remoteDir = await remoteFixturePath(client, sessionKey, "folder")
   })
 
   after(async () => {
-    clearDialectCache()
-    if (client && detected && getDialect(sessionKey).kind === "posix" && remoteDir) {
-      try { await execRemote(client, `rm -rf ${remoteDir}`, { timeout: 15000, sessionKey }) } catch { /* best-effort */ }
+    try {
+      if (client && remoteDir) await removeRemoteFixture(client, sessionKey, remoteDir)
+    } finally {
+      clearDialectCache()
+      if (client) await closeXplat(client)
+      if (localRoot) rmSync(localRoot, { recursive: true, force: true })
     }
-    if (client) await closeXplat(client)
-    if (localRoot) rmSync(localRoot, { recursive: true, force: true })
   })
 
   it("uploads and downloads a folder round-trip byte-identically", async (t) => {
@@ -90,7 +85,8 @@ describe("xplat folder transfer + file tools", () => {
     const dl = await downloadFolder(client, remoteDir, outDir, { sessionKey, overwrite: true, timeout: 180000 })
     assert.ok(dl.success, `download failed: ${JSON.stringify(dl)}`)
 
-    const downloaded = collectTree(join(outDir, basename(remoteDir)))
+    assert.ok(dl.finalPath, "download result missing finalPath")
+    const downloaded = collectTree(dl.finalPath)
     const expected = collectTree(srcDir)
     assert.deepEqual([...downloaded.keys()], [...expected.keys()])
     for (const [rel, buffer] of expected) {
@@ -103,22 +99,29 @@ describe("xplat folder transfer + file tools", () => {
     if (skipReason) return t.skip(skipReason)
     assert.ok(client && detected)
     const tools = await createRemoteTools({ sessionId: "xplat-test", client, cwd: "~", sessionKey })
-    const aTxt = `${srcDir}${process.platform === "win32" ? "\\" : "/"}a.txt`
+    const remotePath = getDialect(sessionKey).kind === "posix" ? posix : win32
+    const aTxt = remotePath.join(remoteDir, "a.txt")
 
     const stat = await tools.stat.execute({ path: aTxt })
     assert.equal(stat.type, "file")
-    assert.ok(stat.sizeBytes > 0, `stat.sizeBytes=${stat.sizeBytes}`)
+    assert.equal(stat.sizeBytes, statSync(join(srcDir, "a.txt")).size)
 
-    const listed = await tools.listDir.execute({ path: srcDir })
+    const spaced = await tools.stat.execute({ path: remotePath.join(remoteDir, "sub", "b c.txt") })
+    assert.equal(spaced.type, "file")
+    assert.equal(spaced.sizeBytes, statSync(join(srcDir, "sub", "b c.txt")).size)
+    assert.equal(remotePath.basename(spaced.path), "b c.txt")
+
+    const listed = await tools.listDir.execute({ path: remoteDir })
     assert.ok((listed.entries ?? []).some((e: any) => e.name === "a.txt"), `entries=${JSON.stringify(listed.entries)}`)
 
     const read = await tools.readFile.execute({ path: aTxt, limit: 1 })
     assert.ok((read as any).content.includes("line1"), JSON.stringify(read))
 
-    const grep = await tools.grep.execute({ pattern: "needle", path: srcDir })
+    const grep = await tools.grep.execute({ pattern: "needle", path: remoteDir })
     assert.ok(grep.count >= 1, `grep.count=${grep.count}`)
+    assert.ok(grep.matches.some((match: { text: string }) => match.text.includes("中文 needle")), JSON.stringify(grep.matches))
 
-    const found = await tools.find.execute({ path: srcDir, name: "b c.txt" })
+    const found = await tools.find.execute({ path: remoteDir, name: "b c.txt" })
     assert.ok(found.count >= 1, `find.count=${found.count}`)
 
     assert.equal(await tools.exists.execute({ path: aTxt }), true)
@@ -128,7 +131,8 @@ describe("xplat folder transfer + file tools", () => {
   it("buildExistsCommand executes to exists/not_found per dialect", async (t) => {
     if (skipReason) return t.skip(skipReason)
     assert.ok(client && detected)
-    const aTxt = `${srcDir}${process.platform === "win32" ? "\\" : "/"}a.txt`
+    const remotePath = getDialect(sessionKey).kind === "posix" ? posix : win32
+    const aTxt = remotePath.join(remoteDir, "a.txt")
     const exists = await execRemote(client, buildExistsCommand(aTxt, sessionKey), { timeout: 15000, sessionKey })
     assert.equal(exists.code, 0)
     assert.equal(exists.stdout.trim(), "exists")

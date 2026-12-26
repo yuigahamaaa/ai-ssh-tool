@@ -26,6 +26,11 @@ const root = mkdtempSync(join(base, "ssh-t-"))
 // node --test runs files in parallel processes. A shared data root allows
 // another scheduler's startup cleanup to unlink a live atomic write.
 if (args.includes("--test")) {
+  // Node 20's runner can stall draining TAP from many concurrent children.
+  // Keep parallel coverage while allowing an explicit caller override.
+  if (process.versions.node.startsWith("20.") && !args.some(arg => arg.startsWith("--test-concurrency"))) {
+    args.splice(1, 0, "--test-concurrency=3")
+  }
   args.splice(1, 0, "--import", new URL("./test-process-state.mjs", import.meta.url).href)
 }
 const env = {

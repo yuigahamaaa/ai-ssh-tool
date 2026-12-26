@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "crypto"
-import { DatabaseSync } from "node:sqlite"
+import { createRequire, isBuiltin } from "node:module"
+import type { DatabaseSync } from "node:sqlite"
 import { normalizeWorkspace, workspacesOverlap } from "./workspace.js"
 import type {
   ClientIdentity,
@@ -53,11 +54,28 @@ function json(value: unknown): string {
   return JSON.stringify(value)
 }
 
+// The coordinator uses only the synchronous prepare/exec/close API shared
+// by the built-in driver and better-sqlite3. Load neither in the SSH client.
+function openDatabase(path: string): DatabaseSync {
+  const require = createRequire(import.meta.url)
+  if (isBuiltin("node:sqlite")) {
+    const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite")
+    return new DatabaseSync(path)
+  }
+  let Driver: new (name: string) => DatabaseSync
+  try {
+    Driver = require("better-sqlite3")
+  } catch (cause) {
+    throw new Error("Coordinator requires node:sqlite or the optional better-sqlite3 dependency.", { cause })
+  }
+  return new Driver(path)
+}
+
 export class CoordinatorStore {
   private db: DatabaseSync
 
   constructor(dbPath = ":memory:") {
-    this.db = new DatabaseSync(dbPath)
+    this.db = openDatabase(dbPath)
     this.db.exec("PRAGMA journal_mode = WAL")
     this.db.exec("PRAGMA foreign_keys = ON")
     this.migrate()

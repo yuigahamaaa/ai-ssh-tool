@@ -12,24 +12,47 @@ import { probeAndDetect, clearDialectCache, getDialect } from "../../remote-dial
 import { putCachedDialect } from "../../remote-dialect/cache.js"
 import type { DetectedDialect } from "../../remote-dialect/detect.js"
 import type { DialectSpec } from "../../remote-dialect/types.js"
-import { xplatConfig, connectXplat, isReachable, sessionKeyFor, closeXplat } from "./helpers.js"
+import { xplatConfig, connectXplatFixture, sessionKeyFor, closeXplat, remoteFixturePath, removeRemoteFixture } from "./helpers.js"
 import type ssh2 from "ssh2"
+import { shellQuote } from "../../shell-quote.js"
+import { psQuote } from "../../remote-dialect/powershell.js"
 
 /** 直接 exec 后台包装命令，从 stderr 捕获 PID 标记。 */
-function execBackgroundCapturePid(client: ssh2.Client, bgCommand: string, dialect: DialectSpec): Promise<number> {
+async function execBackgroundCapturePid(
+  client: ssh2.Client,
+  bgCommand: string,
+  dialect: DialectSpec,
+): Promise<{ pid: number; channel: ssh2.ClientChannel }> {
   return new Promise((resolve, reject) => {
+    let channel: ssh2.ClientChannel | undefined
+    let pending = ""
+    const timer = setTimeout(() => {
+      reject(new Error(`no complete PID marker within 15s: ${JSON.stringify(pending)}`))
+      channel?.close()
+    }, 15000)
+    const fail = (error: Error) => {
+      clearTimeout(timer)
+      reject(error)
+    }
+
     client.exec(bgCommand, (err, stream) => {
-      if (err) return reject(err)
-      const chunks: string[] = []
-      stream.stderr.on("data", (d: Buffer) => chunks.push(d.toString()))
-      stream.on("data", () => { /* drain stdout */ })
-      stream.on("close", () => {
-        const text = chunks.join("")
-        const m = text.match(dialect.pidMarkerPattern())
-        if (m) resolve(parseInt(m[1], 10))
-        else reject(new Error(`no pid marker in stderr: ${JSON.stringify(text)}`))
+      if (err) return fail(err)
+      channel = stream
+      stream.stderr.on("data", (chunk: Buffer) => {
+        pending += chunk.toString()
+        const lines = pending.split(/\r?\n/)
+        pending = lines.pop() ?? ""
+        for (const line of lines) {
+          const marker = line.match(dialect.pidMarkerPattern())
+          if (marker) {
+            clearTimeout(timer)
+            resolve({ pid: Number(marker[1]), channel: stream })
+          }
+        }
       })
-      stream.on("error", reject)
+      stream.on("data", () => { /* drain stdout */ })
+      stream.on("close", () => fail(new Error(`channel closed before PID marker: ${JSON.stringify(pending)}`)))
+      stream.on("error", fail)
     })
   })
 }
@@ -42,16 +65,12 @@ describe("xplat cwd + background/kill lifecycle", () => {
   let skipReason: string | undefined
 
   before(async () => {
-    if (!(await isReachable(conf.host, conf.port))) {
-      skipReason = `no sshd listening at ${conf.host}:${conf.port}`
+    const connection = await connectXplatFixture(conf)
+    if ("skipReason" in connection) {
+      skipReason = connection.skipReason
       return
     }
-    try {
-      client = await connectXplat(conf)
-    } catch (e) {
-      skipReason = `cannot authenticate to ${conf.host}:${conf.port}: ${(e as Error).message}`
-      return
-    }
+    client = connection.client
     sessionKey = sessionKeyFor(conf)
     detected = await probeAndDetect(client)
     putCachedDialect(sessionKey, detected)
@@ -66,46 +85,56 @@ describe("xplat cwd + background/kill lifecycle", () => {
     if (skipReason) return t.skip(skipReason)
     assert.ok(client && detected)
     const dialect = getDialect(sessionKey)
-    const marker = Date.now().toString(36)
-    const dir = dialect.kind === "posix" ? `/tmp/xplat-cwd-${marker}` : `$env:TEMP\\xplat-cwd-${marker}`
-    const mkdir = dialect.kind === "posix" ? `mkdir -p ${dir}` : `New-Item -ItemType Directory -Force -Path '${dir}' | Out-Null`
-    const created = await execRemote(client, mkdir, { timeout: 15000, sessionKey })
-    assert.equal(created.code, 0, created.stderr)
+    const dir = await remoteFixturePath(client, sessionKey, "cwd")
+    const mkdir = dialect.kind === "posix"
+      ? `mkdir -p ${shellQuote(dir)}`
+      : `New-Item -ItemType Directory -Force -Path ${psQuote(dir)} -ErrorAction Stop | Out-Null`
+    try {
+      const created = await execRemote(client, mkdir, { timeout: 15000, sessionKey })
+      assert.equal(created.code, 0, created.stderr)
 
-    const resolved = await resolveRemoteCwd(client, dir, undefined, sessionKey)
-    assert.ok(dialect.isValidAbsPath(resolved), `resolved=${resolved}`)
+      const resolved = await resolveRemoteCwd(client, dir, undefined, sessionKey)
+      assert.ok(dialect.isValidAbsPath(resolved), `resolved=${resolved}`)
 
-    const pwdCmd = dialect.kind === "posix" ? "pwd -P" : "(Get-Location).Path"
-    const pwd = await remoteExec(client, pwdCmd, { cwd: dir, sessionKey, timeout: 15000 })
-    assert.equal(pwd.code, 0, pwd.stderr)
-    assert.equal(pwd.stdout.replace(/\r?\n$/, ""), resolved)
+      const pwdCmd = dialect.kind === "posix" ? "pwd -P" : "(Get-Location).Path"
+      const pwd = await remoteExec(client, pwdCmd, { cwd: dir, sessionKey, timeout: 15000 })
+      assert.equal(pwd.code, 0, pwd.stderr)
+      assert.equal(pwd.stdout.replace(/\r?\n$/, ""), resolved)
+    } finally {
+      await removeRemoteFixture(client, sessionKey, dir)
+    }
   })
 
   it("starts a background process, verifies it is alive, then kills it", async (t) => {
     if (skipReason) return t.skip(skipReason)
     assert.ok(client && detected)
     const dialect = getDialect(sessionKey)
-    const cmd = dialect.kind === "posix" ? "sleep 30" : "Start-Sleep -Seconds 30"
-    const pid = await execBackgroundCapturePid(client, dialect.buildBackground(cmd), dialect)
-    assert.ok(Number.isInteger(pid) && pid > 0, `captured pid=${pid}`)
-
-    const aliveCmd = dialect.kind === "posix" ? `kill -0 ${pid} 2>/dev/null` : `Get-Process -Id ${pid} -ErrorAction SilentlyContinue`
-    const alive = await execRemote(client, aliveCmd, { timeout: 15000, sessionKey })
-    assert.equal(alive.code, 0, `expected process ${pid} alive`)
-
-    await new Promise<void>((resolve, reject) => {
-      client!.exec(dialect.buildKill(pid), (err) => (err ? reject(err) : resolve()))
-    })
-
+    const cmd = dialect.kind === "posix" ? "exec sleep 30" : "Start-Sleep -Seconds 30"
+    const { pid, channel } = await execBackgroundCapturePid(client, dialect.buildBackground(cmd), dialect)
+    const aliveCmd = dialect.kind === "posix"
+      ? `kill -0 ${pid} 2>/dev/null`
+      : `if (Get-Process -Id ${pid} -ErrorAction SilentlyContinue) { exit 0 }; exit 1`
+    const kill = () => execRemote(client!, dialect.buildKill(pid), { timeout: 15000, sessionKey })
     let dead = false
-    for (let i = 0; i < 20; i++) {
-      const check = await execRemote(client, aliveCmd, { timeout: 15000, sessionKey })
-      if (check.code !== 0) {
-        dead = true
-        break
+    try {
+      assert.ok(Number.isSafeInteger(pid) && pid > 0, `captured pid=${pid}`)
+      const alive = await execRemote(client, aliveCmd, { timeout: 15000, sessionKey })
+      assert.equal(alive.code, 0, `expected process ${pid} alive: ${alive.stderr}`)
+      const killed = await kill()
+      assert.equal(killed.code, 0, killed.stderr)
+      for (let i = 0; i < 20; i++) {
+        const check = await execRemote(client, aliveCmd, { timeout: 15000, sessionKey })
+        if (check.code === 1) {
+          dead = true
+          break
+        }
+        assert.equal(check.code, 0, check.stderr)
+        await new Promise((r) => setTimeout(r, 200))
       }
-      await new Promise((r) => setTimeout(r, 200))
+      assert.ok(dead, `process ${pid} still alive after kill`)
+    } finally {
+      if (!dead && Number.isSafeInteger(pid) && pid > 0) await kill().catch(() => undefined)
+      channel.close()
     }
-    assert.ok(dead, `process ${pid} still alive after kill`)
   })
 })

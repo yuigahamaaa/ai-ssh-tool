@@ -18,6 +18,8 @@
 
 ## English
 
+The optional coordinator uses the built-in `node:sqlite` when available. On Node 20, install optional dependencies with `npm ci --include=optional` to use its `better-sqlite3` driver. The SSH client does not need SQLite.
+
 ### Why
 
 AI coding agents (Claude, Cursor, Copilot, etc.) need to work on remote servers through SSH. Existing tools like `node-ssh` or raw `ssh2` are library-level — they don't provide:
@@ -608,6 +610,8 @@ MIT
 <a id="中文"></a>
 
 ## 中文
+
+可选协调器优先使用内置 `node:sqlite`。Node 20 使用协调器时请用 `npm ci --include=optional` 安装 `better-sqlite3`。普通 SSH 客户端无需 SQLite。
 
 ### 为什么需要这个工具
 

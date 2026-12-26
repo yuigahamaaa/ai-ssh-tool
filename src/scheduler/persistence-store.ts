@@ -31,8 +31,9 @@ export class TaskCommitUncertainError extends Error {
   }
 }
 
-function syncPath(path: string): void {
-  const fd = openSync(path, "r")
+function syncPath(path: string, directory = false): void {
+  // FlushFileBuffers requires a writable file handle on Windows.
+  const fd = openSync(path, directory ? "r" : "r+")
   try {
     fsyncSync(fd)
   } finally {
@@ -48,7 +49,7 @@ function atomicWrite(filePath: string, data: string, durable = false): void {
     renameSync(tempPath, filePath)
     if (durable && process.platform !== "win32") {
       try {
-        syncPath(dirname(filePath))
+        syncPath(dirname(filePath), true)
       } catch (err) {
         const code = (err as NodeJS.ErrnoException).code
         // Some filesystems do not support directory fsync. File data is

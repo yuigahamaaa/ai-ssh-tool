@@ -768,7 +768,7 @@ async function uploadFolderSftp(
   walk(localPath, "")
 
   // 嵌套文件的远端父目录必须逐一递归 mkdir，否则真实 SFTP put 会 ENOENT
-  const parents = new Set(entries.map((e) => dirname(`${root}/${e.rel}`)))
+  const parents = new Set(entries.map((e) => pathPosix.dirname(`${root}/${e.rel}`)))
   const sftp2 = await openSftp(client, options?.timeout)
   try {
     for (const parent of parents) await sftpMkdirP(sftp2, parent)
@@ -816,7 +816,7 @@ async function downloadFolderSftp(
 ): Promise<TransferResult> {
   const startTime = Date.now()
   const root = normalizeRemoteSftpPath(remotePath)
-  const folderName = basename(root)
+  const folderName = pathPosix.basename(root)
   const requestedExtractPath = join(localPath, folderName)
   const targetDecision = checkLocalDirectoryOverwrite(requestedExtractPath, options)
   if (!targetDecision.proceed) {

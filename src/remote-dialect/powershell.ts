@@ -11,31 +11,36 @@ export function encodePS(script: string): string {
   return Buffer.from(script, "utf16le").toString("base64")
 }
 
+const utf8Console = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)"
+
 export const powershellDialect: DialectSpec = {
   kind: "powershell",
 
   buildExec(command, opts) {
-    const lines: string[] = []
+    const lines = [utf8Console]
     lines.push('[Console]::Error.WriteLine("SSH_TOOL_PID:$PID")')
-    if (opts?.cwd) lines.push(`Set-Location -LiteralPath ${psQuote(opts.cwd)}`)
+    if (opts?.cwd) lines.push(`Set-Location -LiteralPath ${psQuote(opts.cwd)} -ErrorAction Stop`)
     if (opts?.env) {
       for (const [k, v] of Object.entries(opts.env)) {
         lines.push(`$env:${assertEnvName(k)} = ${psQuote(v)}`)
       }
     }
-    lines.push(`Invoke-Expression -Command ${psQuote(command)}`)
+    // Evaluate status inside the same script as the user's last statement.
+    // In Windows PowerShell an Invoke-Expression boundary can reset $?.
+    const status = 'if (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }'
+    lines.push(`Invoke-Expression -Command ${psQuote(`${command}\n${status}`)}`)
     return `powershell -NoLogo -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand ${encodePS(lines.join("\n"))}`
   },
 
   buildBackground(command, opts) {
     const inner: string[] = []
-    if (opts?.cwd) inner.push(`Set-Location -LiteralPath ${psQuote(opts.cwd)}`)
+    if (opts?.cwd) inner.push(`Set-Location -LiteralPath ${psQuote(opts.cwd)} -ErrorAction Stop`)
     inner.push(`Invoke-Expression -Command ${psQuote(command)}`)
     const innerEncoded = encodePS(inner.join("\n"))
     // -ArgumentList 各项单引号包裹；Base64 无空格/引号，无二次拆词风险。
     const outer =
-      `$p = Start-Process -FilePath "powershell" -ArgumentList '-NoProfile','-EncodedCommand','${innerEncoded}' -WindowStyle Hidden -PassThru; ` +
-      '[Console]::Error.WriteLine("SSH_TOOL_PID:" + $p.Id)'
+      `$p = Start-Process -FilePath "powershell" -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','${innerEncoded}' -WindowStyle Hidden -PassThru -ErrorAction Stop; ` +
+      '[Console]::Error.WriteLine("SSH_TOOL_PID:" + $p.Id); $p.WaitForExit(); exit $p.ExitCode'
     return `powershell -NoLogo -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand ${encodePS(outer)}`
   },
 
