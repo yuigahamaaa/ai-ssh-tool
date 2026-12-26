@@ -77,6 +77,8 @@ export interface ScheduleRequest {
 export type IncompleteOutput = Partial<Record<"stdout" | "stderr", true>>
 
 export interface ScheduledTask {
+  /** Daemon-owned connection configuration used to authorize reconnects. */
+  connectionKey?: string
   requestIdentity?: string
   durableQueue?: true
   submissionRejected?: true

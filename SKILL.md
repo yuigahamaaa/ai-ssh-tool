@@ -171,7 +171,7 @@ ssh-tool/
 6. 测试、构建、安装、脚本、迁移、部署这类重任务，若不使用命令配方且不需要立即等完整结果，优先用 `ssh_schedule` 提交并保存 `taskId`。
 7. 读写普通文本文件优先用 `ssh_read_file` / `ssh_write_file`，不要用 `ssh_exec cat/sed/echo/base64` 代替；完整文件、二进制、大文件优先用 `ssh_upload` / `ssh_download`。
 8. 不要绕过调度器。只有确认两个任务互不竞争 CPU、端口、工作目录、依赖缓存、数据库或全局状态时，才使用 `if_busy: "run_anyway"`。
-9. `scheduler: "bypass"` 是紧急逃生口，不是常规并发开关。它仍会登记任务，但会跳过排队。
+9. 同一目标默认最多运行 4 个命令，其中大型任务最多 1 个。`bypass` 和 `run_anyway` 都受容量和锁限制。排队后用原任务号等待。
 10. 如果返回 `action: "queued"`，不要重复提交同一个命令。保存 `taskId`，先做不依赖该结果的读文件、搜索、方案整理，再用 `ssh_wait_task`、`ssh_exec_status` 或 `ssh_queue_status` 查询。
 11. 如果返回 `waitTimedOut: true`，命令没有失败，只是前台等待超时。用 `ssh_exec_status` 查看同一个 `taskId`，不要直接重跑；如果这是服务/watch/log 命令，下次一开始就用 `ssh_exec_background`。
 12. 如果返回 `result.truncated: true`，内联 stdout/stderr 只是 tail。完整输出在 `result.stdoutPath` / `result.stderrPath`，需要时读取文件或用 `ssh_exec_status(mode="full")`。
@@ -267,11 +267,11 @@ AI 读取 `ok`、`kind`、`data`、`agentGuidance`。调度结果用 `data.actio
 
 | 参数 | 可选值 | 说明 |
 |------|--------|------|
-| `scheduler` | `"auto"`（默认） / `"bypass"` | `auto`=走调度器排队；`bypass`=跳过排队直接执行（仍会记录任务状态） |
+| `scheduler` | `"auto"`（默认） / `"bypass"` | 两种取值均登记任务，并遵守容量和互斥锁 |
 | `intent` | `"inspect"` / `"search"` / `"test"` / `"build"` / `"install"` / `"server"` / `"deploy"` / `"migration"` / `"cleanup"` / `"custom"` | 任务意图（用于调度决策） |
 | `cost` | `"tiny"` / `"small"` / `"medium"` / `"large"` / `"exclusive"` | 预估成本（用于调度决策） |
 | `urgency` | `"low"` / `"normal"` / `"high"` / `"urgent"` | 紧急程度（用于记录和后续策略扩展） |
-| `if_busy` | `"run_anyway"` / `"wait"` / `"queue"` / `"fail"` | 主机忙时策略：默认 heavy/medium 会 `queue`；`run_anyway` 是显式并发许可 |
+| `if_busy` | `"run_anyway"` / `"wait"` / `"queue"` / `"fail"` | 硬上限或锁冲突时 `run_anyway` 仍排队。按实际 action 处理 |
 | `force` | `true` / `false` | `true`=强制执行有风险的命令 |
 
 ### 任务分类说明
@@ -435,7 +435,7 @@ AI 读取 `ok`、`kind`、`data`、`agentGuidance`。调度结果用 `data.actio
 }
 ```
 
-#### 场景 7.4：用 bypass 跳过排队（少用）
+#### 场景 7.4：使用 bypass 时仍要检查排队结果
 ```json
 {
   "name": "ssh_exec",

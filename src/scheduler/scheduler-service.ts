@@ -27,6 +27,7 @@ import { VirtualCwdStore } from "./virtual-cwd-store.js"
 import { OutputStore } from "./output-store.js"
 import { EventLog } from "./event-log.js"
 import { LockManager } from "./lock-manager.js"
+import { checkAdmission } from "./admission.js"
 
 const FINISHED_TASK_TTL_MS = 60 * 60 * 1000
 const EVICT_BATCH_SIZE = 100
@@ -120,6 +121,8 @@ export class SchedulerService {
   private lastOutputCleanupAt = 0
   private outputCleanupThrottleMs: number
   private pumpingHosts = new Set<string>()
+  private cancelling = new Set<string>()
+  private disposing = false
 
   private runningByHost = new Map<string, Set<string>>()
   private queuedByHost = new Map<string, Set<string>>()
@@ -163,11 +166,6 @@ export class SchedulerService {
     this.outputCleanupThrottleMs = opts?.outputCleanupThrottleMs ?? 5 * 60 * 1000
 
     this.restore()
-    // P0-2: Sweep stale task files left behind by previous daemon runs.
-    // evictOldTasks only runs while the daemon is alive; without this
-    // sweep, files from crashed/killed sessions would accumulate forever.
-    this.persistence.cleanupOldTaskFiles()
-    this.persistence.cleanupTempFiles()
     this.cleanupOutputs()
 
     // Idle eviction: periodically clean up finished tasks even when scheduler is idle.
@@ -195,6 +193,8 @@ export class SchedulerService {
    * tasks (callers should treat it as terminated).
    */
   dispose(): void {
+    this.persistence.stopStartupCleanup()
+    this.disposing = true
     if (this.idleEvictTimer) {
       clearInterval(this.idleEvictTimer)
       this.idleEvictTimer = null
@@ -241,7 +241,7 @@ export class SchedulerService {
   }
 
   private restore(): void {
-    const { queued, stale } = this.persistence.restore()
+    const { queued, stale } = this.persistence.restore({ cleanup: true })
     for (const task of stale) {
       this.tasks.set(task.id, task)
       this.addToIndex(task)
@@ -287,6 +287,9 @@ export class SchedulerService {
       force: req.force,
     })
     const task = this.createTask(req, effectiveCwd, classification)
+    const admission = this.findBlockers(task)
+    if (admission) throw new Error(admission.reason)
+    if (this.getTask(task.id)) throw new Error(`Task id ${task.id} already exists`)
     task.status = "running"
     task.queuePosition = undefined
     task.startedAt = Date.now()
@@ -327,12 +330,12 @@ export class SchedulerService {
     const task = this.tasks.get(taskId)
     if (!task) return
     if (task.status !== "running") return
+    this.removeFromIndex(task)
     task.exitCode = result.code
     task.signal = result.signal ?? null
     task.status = (result.status as ScheduledTaskStatus | undefined) ?? (result.code === 0 ? "completed" : "failed")
     task.finishedAt = Date.now()
     task.updatedAt = Date.now()
-    this.removeFromIndex(task)
     this.addToFinishedIndex(task)
     this.lockManager.releaseForTask(taskId)
     this.clearTaskLocks(taskId)
@@ -400,7 +403,7 @@ export class SchedulerService {
     return decision
   }
 
-  schedule(req: ScheduleRequest): ScheduleDecision {
+  schedule(req: ScheduleRequest, connectionKey?: string): ScheduleDecision {
     this.registerAgent(req.agent)
 
     // Idempotency: a client may retry with the same task id after an IPC
@@ -451,113 +454,32 @@ export class SchedulerService {
     }
 
     const task = this.createTask(req, effectiveCwd, classification)
+    task.connectionKey = connectionKey
     task.requestIdentity = identity
     this.tasks.set(task.id, task)
     this.outputStore.create(task.id)
     this.eventLog.log("task_created", { taskId: task.id, hostId: task.hostId, agentId: task.agentId, data: { command: task.command } })
     this.invokeHook("onTaskCreated", task)
 
-    if (req.scheduler === "bypass") {
+    const admission = this.findBlockers(task)
+    if (!admission) {
       const started = this.startTask(task)
-      if (started) {
-        return {
-          action: "run_now",
-          taskId: task.id,
-          effectiveCwd,
-          classification,
-          reason: "scheduler=bypass, skipped queue but task is still registered.",
-        }
-      }
-      if (task.status === "failed") {
-        return {
-          action: "rejected",
-          taskId: task.id,
-          effectiveCwd,
-          classification,
-          status: task.submissionUncertain ? "unknown" : task.status,
-          reason: task.decisionReason ?? "Failed to persist task state before dispatch.",
-        }
-      }
-      // Lock acquisition failed (another task holds the lock). Task was
-      // re-enqueued by startTask; report queued status to caller.
       return {
-        action: "queued",
+        action: started ? "run_now" : "rejected",
         taskId: task.id,
         effectiveCwd,
         classification,
-        reason: "bypass requested but lock unavailable; task queued.",
+        ...(started ? {} : { status: task.submissionUncertain ? "unknown" as const : task.status }),
+        reason: started ? "Host has capacity; started execution." : task.decisionReason ?? "Unable to start task.",
       }
     }
 
-    const blockers = this.findBlockers(task)
-    if (blockers.length === 0) {
-      const started = this.startTask(task)
-      if (started) {
-        return {
-          action: "run_now",
-          taskId: task.id,
-          effectiveCwd,
-          classification,
-          reason: "No conflicting tasks on this host; started execution.",
-        }
-      }
-      if (task.status === "failed") {
-        return {
-          action: "rejected",
-          taskId: task.id,
-          effectiveCwd,
-          classification,
-          status: task.submissionUncertain ? "unknown" : task.status,
-          reason: task.decisionReason ?? "Failed to persist task state before dispatch.",
-        }
-      }
-      // Re-enqueued by startTask (lock race). Report queued status.
-      return {
-        action: "queued",
-        taskId: task.id,
-        effectiveCwd,
-        classification,
-        reason: "Lock unavailable after blocker check; task queued for retry.",
-      }
-    }
-
+    const blockers = admission.taskIds.flatMap(id => {
+      const blocker = this.tasks.get(id)
+      return blocker ? [toSummary(blocker)] : []
+    })
     const ifBusy = req.ifBusy ?? this.defaultIfBusy(classification)
-
-    const hasExclusiveBlocker = blockers.some(b => b.classification?.cost === "exclusive")
-    const effectiveIfBusy = (ifBusy === "run_anyway" && hasExclusiveBlocker) ? "queue" : ifBusy
-
-    if (effectiveIfBusy === "run_anyway") {
-      const started = this.startTask(task)
-      if (started) {
-        return {
-          action: "run_now",
-          taskId: task.id,
-          effectiveCwd,
-          classification,
-          blockers,
-          reason: "if_busy=run_anyway, executing despite conflicts.",
-        }
-      }
-      if (task.status === "failed") {
-        return {
-          action: "rejected",
-          taskId: task.id,
-          effectiveCwd,
-          classification,
-          blockers,
-          status: task.submissionUncertain ? "unknown" : task.status,
-          reason: task.decisionReason ?? "Failed to persist task state before dispatch.",
-        }
-      }
-      return {
-        action: "queued",
-        taskId: task.id,
-        effectiveCwd,
-        classification,
-        blockers,
-        reason: "run_anyway requested but lock unavailable; task queued.",
-      }
-    }
+    const effectiveIfBusy = ifBusy === "run_anyway" ? "queue" : ifBusy
 
     if (effectiveIfBusy === "fail") {
       this.rejectUnacceptedTask(task, "Host is busy.")
@@ -601,7 +523,7 @@ export class SchedulerService {
       effectiveCwd,
       classification,
       blockers,
-      reason: "Host has conflicting tasks; command queued.",
+      reason: `${admission.reason} Command queued.`,
       recommendedNextStep: "Do unrelated read-only work; call ssh_wait_task or ssh_queue_status later.",
     }
   }
@@ -683,7 +605,7 @@ export class SchedulerService {
 
   cancelTask(taskId: string, pump = true): boolean {
     const task = this.tasks.get(taskId)
-    if (!task) return false
+    if (!task || this.cancelling.has(taskId)) return false
     if (task.status !== "running" && task.status !== "queued") return false
 
     const hostId = task.hostId
@@ -695,32 +617,27 @@ export class SchedulerService {
       return persisted
     }
 
-    // Mark cancelled before stopping the channel: its synchronous close
-    // callback must not replace the accepted cancellation with an exit code.
-    const updatedAt = task.updatedAt
-    const decisionReason = task.decisionReason
+    // Keep the capacity slot occupied while stop() runs. A synchronous
+    // close callback cannot finish or replace an in-progress cancellation.
+    this.cancelling.add(taskId)
+    try {
+      const controller = this.foregroundTaskControllers.get(taskId) ?? this.backgroundTaskControllers.get(taskId)
+      if (controller) {
+        this.foregroundTaskControllers.delete(taskId)
+        this.backgroundTaskControllers.delete(taskId)
+        try { controller.stop() } catch { /* best-effort */ }
+      } else {
+        const runner = this.taskRunners.get(taskId) ?? this.runner
+        if (!runner.cancel?.(task)) return false
+      }
+    } finally {
+      this.cancelling.delete(taskId)
+    }
+
     this.removeFromIndex(task)
     task.status = "cancelled"
     task.finishedAt = task.updatedAt = Date.now()
     task.decisionReason = "Cancelled by cancel request."
-
-    const controller = this.foregroundTaskControllers.get(taskId) ?? this.backgroundTaskControllers.get(taskId)
-    if (controller) {
-      this.foregroundTaskControllers.delete(taskId)
-      this.backgroundTaskControllers.delete(taskId)
-      try { controller.stop() } catch { /* best-effort */ }
-    } else {
-      const runner = this.taskRunners.get(taskId) ?? this.runner
-      if (!runner.cancel?.(task)) {
-        task.status = "running"
-        task.updatedAt = updatedAt
-        task.finishedAt = undefined
-        task.decisionReason = decisionReason
-        this.addToIndex(task)
-        return false
-      }
-    }
-
     this.addToFinishedIndex(task)
     this.taskRunners.delete(taskId)
     this.streamedOutputTasks.delete(taskId)
@@ -865,9 +782,11 @@ export class SchedulerService {
   }
 
   releaseLock(lockId: string): boolean {
+    const hostId = this.lockManager.hostForLock(lockId)
     const result = this.lockManager.release(lockId)
     if (result) {
       this.eventLog.log("lock_released", { data: { lockId } })
+      if (hostId) this.pumpQueue(hostId)
     }
     return result
   }
@@ -940,6 +859,7 @@ export class SchedulerService {
     task.queuePosition = undefined
     task.startedAt = Date.now()
     task.updatedAt = task.startedAt
+    this.addToIndex(task)
     // The queue -> running transition must be durable before the runner is
     // invoked. Otherwise a crash/pre-flush snapshot would still say queued
     // and recovery would dispatch the same task a second time.
@@ -947,11 +867,12 @@ export class SchedulerService {
       this.persistence.saveTaskSync(task)
     } catch (err) {
       this.handleStartPersistenceFailure(task, err)
+      this.pumpQueue(task.hostId)
       return false
     }
-    this.addToIndex(task)
     this.eventLog.log("task_started", { taskId: task.id, hostId: task.hostId, agentId: task.agentId })
     this.invokeHook("onTaskStarted", task)
+    if (task.status !== "running") return true
 
     try {
       const runner = this.taskRunners.get(task.id) ?? this.runner
@@ -975,8 +896,9 @@ export class SchedulerService {
             this.finishTask(task.id, timedOut ? "timeout" : code === 0 ? "completed" : "failed", code, signal)
           }
         )
-        if (task.status === "running" && controller && typeof controller.stop === "function") {
-          this.backgroundTaskControllers.set(task.id, controller)
+        if (controller && typeof controller.stop === "function") {
+          if (task.status === "running") this.backgroundTaskControllers.set(task.id, controller)
+          else if (this.isCancelled(task)) controller.stop()
         }
       } else {
         const onOutput = (stdout: string, stderr: string): void => {
@@ -998,7 +920,8 @@ export class SchedulerService {
         const runPromise = "promise" in run ? run.promise : run
         const stopFn = (run as Partial<TaskRunHandle>).stop
         if (typeof stopFn === "function") {
-          this.foregroundTaskControllers.set(task.id, { stop: stopFn })
+          if (task.status === "running") this.foregroundTaskControllers.set(task.id, { stop: stopFn })
+          else if (this.isCancelled(task)) stopFn()
         }
         runPromise
           .then((result: TaskRunResult) => this.finishTask(
@@ -1024,6 +947,7 @@ export class SchedulerService {
    * resumable queued snapshot from disk, and pump queued work.
    */
   private handleStartPersistenceFailure(task: ScheduledTask, err: unknown): void {
+    this.removeFromIndex(task)
     const now = Date.now()
     const message = err instanceof Error ? err.message : String(err)
     task.status = "failed"
@@ -1077,7 +1001,7 @@ export class SchedulerService {
 
   private finishTask(taskId: string, status: ScheduledTaskStatus, exitCode: number, signal?: string, stdout?: string, stderr?: string): void {
     const task = this.tasks.get(taskId)
-    if (!task) return
+    if (!task || this.cancelling.has(taskId)) return
     if (task.status !== "running") return
 
     this.taskRunners.delete(taskId)
@@ -1142,41 +1066,15 @@ export class SchedulerService {
     task.updatedAt = Date.now()
   }
 
-  private findBlockers(task: ScheduledTask): ScheduledTaskSummary[] {
-    const runningIds = this.runningByHost.get(task.hostId)
-    if (!runningIds || runningIds.size === 0) return []
+  private isCancelled(task: ScheduledTask): boolean {
+    return task.status === "cancelled"
+  }
 
-    const nonBypass: ScheduledTask[] = []
-    for (const id of runningIds) {
-      const t = this.tasks.get(id)
-      if (!t || t.status !== "running") continue
-      if (t.scheduler !== "bypass") nonBypass.push(t)
-    }
-
-    if (task.classification.cost === "exclusive" || task.classification.cost === "large") {
-      if (task.effectiveCwd) {
-        const workdirConflicts = this.lockManager.getConflictingLocks("workdir", task.effectiveCwd, task.hostId)
-        if (workdirConflicts.length > 0) {
-          const blockingTaskIds = workdirConflicts.map(l => l.ownerTaskId).filter(Boolean) as string[]
-          return blockingTaskIds
-            .map(id => this.tasks.get(id))
-            .filter((t): t is ScheduledTask => t !== undefined)
-            .map(toSummary)
-        }
-      }
-    }
-
-    switch (task.classification.cost) {
-      case "tiny":
-        return nonBypass.filter(t => t.classification.cost === "exclusive").map(toSummary)
-      case "small":
-      case "medium":
-        return nonBypass.length >= this.maxTotalRunning ? nonBypass.map(toSummary) : []
-      case "large":
-        return nonBypass.filter(t => t.classification.cost === "large" || t.classification.cost === "exclusive").map(toSummary)
-      case "exclusive":
-        return nonBypass.map(toSummary)
-    }
+  private findBlockers(task: ScheduledTask, running = this.getRunningTasks(task.hostId)) {
+    return checkAdmission(task, running, {
+      total: this.maxTotalRunning,
+      large: this.maxLargeRunning,
+    }, this.lockManager)
   }
 
   private rejectUnacceptedTask(task: ScheduledTask, reason: string): void {
@@ -1220,123 +1118,22 @@ export class SchedulerService {
   }
 
   private pumpQueue(hostId: string): void {
-    // The non-bypass running snapshot is O(r), so recomputing it per task
-    // would turn the queue drain into O(queued × running) — the very
-    // thing this refactor is meant to avoid. We recompute the snapshot
-    // and the per-cost counters only when a task actually starts, since
-    // `startTask` is the only event in the loop body that can grow the
-    // running set. Each pass of the loop consumes a known prefix of
-    // the queue, and tasks that would no longer fit are skipped on
-    // the next pumpQueue invocation (which is cheap — typically
-    // immediately, via `finishTask`).
-    if (this.pumpingHosts.has(hostId)) return
+    if (this.disposing || this.pumpingHosts.has(hostId)) return
     this.pumpingHosts.add(hostId)
     try {
-    while (true) {
-      const nonBypass = this.getNonBypassRunningTasks(hostId)
-      const queued = this.getQueuedTasks(hostId)
-      if (queued.length === 0) break
-
-      const nonBypassCount = nonBypass.length
-      const largeOrExclusiveCount = nonBypass.reduce(
-        (n, t) => (t.classification.cost === "large" || t.classification.cost === "exclusive" ? n + 1 : n),
-        0,
-      )
-      const exclusiveCount = nonBypass.reduce(
-        (n, t) => (t.classification.cost === "exclusive" ? n + 1 : n),
-        0,
-      )
-
-      let startedAny = false
-      for (const task of queued) {
-        if (this.findBlockersWithPrecomputed(task, nonBypass, nonBypassCount, largeOrExclusiveCount, exclusiveCount).length === 0) {
-          // startTask returns false if the lock couldn't be acquired (task
-          // was re-enqueued). In that case we skip cleanup and let the loop
-          // try the next queued task instead.
-          const started = this.startTask(task)
-          if (started) {
-            this.eventLog.log("task_dequeued", { taskId: task.id, hostId: task.hostId, agentId: task.agentId })
-          }
-          if (task.status !== "queued") {
-            startedAny = true
-            break // Recompute after every transition, including failed dispatch.
-          }
-        }
+      while (true) {
+        const running = this.getRunningTasks(hostId)
+        if (running.length >= this.maxTotalRunning) break
+        const task = this.getQueuedTasks(hostId).find(candidate => !this.findBlockers(candidate, running))
+        if (!task) break
+        const started = this.startTask(task)
+        if (started) this.eventLog.log("task_dequeued", { taskId: task.id, hostId, agentId: task.agentId })
+        if (task.status === "queued") break
       }
-      if (!startedAny) break
-    }
     } finally {
       this.pumpingHosts.delete(hostId)
+      this.recomputeQueuePositions(hostId)
     }
-    this.recomputeQueuePositions(hostId)
-  }
-
-  /**
-   * Snapshot the non-bypass running tasks for a host. Cheap O(r) walk that
-   * callers can pass into `findBlockersWithPrecomputed` to amortize across
-   * the queue drain.
-   */
-  private getNonBypassRunningTasks(hostId: string): ScheduledTask[] {
-    const runningIds = this.runningByHost.get(hostId)
-    if (!runningIds || runningIds.size === 0) return []
-    const out: ScheduledTask[] = []
-    for (const id of runningIds) {
-      const t = this.tasks.get(id)
-      if (!t || t.status !== "running") continue
-      if (t.scheduler !== "bypass") out.push(t)
-    }
-    return out
-  }
-
-  /**
-   * Same blocker check as `findBlockers`, but reuses pre-computed running
-   * sets and per-cost counters. Also folds the lock-conflict check (large
-   * / exclusive only) inline so the per-task fast path stays O(1) given
-   * the precomputed counts.
-   */
-  private findBlockersWithPrecomputed(
-    task: ScheduledTask,
-    nonBypass: ScheduledTask[],
-    nonBypassCount: number,
-    largeOrExclusiveCount: number,
-    exclusiveCount: number,
-  ): ScheduledTaskSummary[] {
-    // Lock conflict check FIRST — bypass/external tasks hold locks but are NOT
-    // counted in nonBypass. Without this, `nonBypassCount === 0` would let a
-    // queued task start while a bypass/external task holds a conflicting lock.
-    if (task.classification.cost === "exclusive" || task.classification.cost === "large") {
-      if (task.effectiveCwd) {
-        const workdirConflicts = this.lockManager.getConflictingLocks("workdir", task.effectiveCwd, task.hostId)
-        if (workdirConflicts.length > 0) {
-          const blockingTaskIds = workdirConflicts.map((l) => l.ownerTaskId).filter(Boolean) as string[]
-          const blockingSummaries: ScheduledTaskSummary[] = []
-          for (const id of blockingTaskIds) {
-            const t = this.tasks.get(id)
-            if (t) blockingSummaries.push(toSummary(t))
-          }
-          if (blockingSummaries.length > 0) return blockingSummaries
-        }
-      }
-    }
-
-    if (nonBypassCount === 0) return []
-
-    switch (task.classification.cost) {
-      case "tiny":
-        return exclusiveCount > 0
-          ? nonBypass.filter((t) => t.classification.cost === "exclusive").map(toSummary)
-          : []
-      case "small":
-      case "medium":
-        return nonBypassCount >= this.maxTotalRunning ? nonBypass.map(toSummary) : []
-      case "large":
-        return largeOrExclusiveCount > 0
-          ? nonBypass.filter((t) => t.classification.cost === "large" || t.classification.cost === "exclusive").map(toSummary)
-          : []
-      case "exclusive":
-        return nonBypass.map(toSummary)
-    }
-    return []
   }
 
   private getRunningTasks(hostId?: string): ScheduledTask[] {

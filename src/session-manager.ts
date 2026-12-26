@@ -7,6 +7,7 @@ import { createHash } from "crypto"
 import { randomUUID } from "crypto"
 import { EventEmitter } from "events"
 import { SSHConnection } from "./connection.js"
+import { SessionLifecycle } from "./session-lifecycle.js"
 import { log } from "./logger.js"
 import type {
   ConnectionEvent,
@@ -21,6 +22,7 @@ export class SSHSessionManager extends EventEmitter {
   private sessions = new Map<string, {
     connection: SSHConnection
     session: SSHSession
+    lifecycle: SessionLifecycle
     listeners: ConnectionEventListener[]
   }>()
 
@@ -46,9 +48,13 @@ export class SSHSessionManager extends EventEmitter {
         host: hop.host,
         port: hop.port,
         username: hop.auth?.username,
-        // Include an auth fingerprint so credential rotation never silently
-        // reuses a connection established with the old credentials.
-        authFingerprint: hop.auth?.password ?? hop.auth?.privateKey ?? hop.auth?.agent ?? null,
+        password: hop.auth?.password,
+        privateKey: hop.auth?.privateKey,
+        passphrase: hop.auth?.passphrase,
+        agent: hop.auth?.agent,
+        agentForward: hop.auth?.agentForward,
+        strictHostKeyChecking: hop.strictHostKeyChecking,
+        knownHostsPath: hop.knownHostsPath,
       }
     })
     return createHash("md5").update(JSON.stringify(normalized)).digest("hex").slice(0, 16)
@@ -124,6 +130,7 @@ export class SSHSessionManager extends EventEmitter {
       const existingSession = this.getSessionByHash(configHash)
       if (existingSession && existingSession.status === "connected") {
         log("sm", `Reusing existing session ${existingSession.id.slice(0, 8)} for config ${configHash}`)
+        this.sessions.get(existingSession.id)?.lifecycle.touch()
         return existingSession
       }
       const pending = this.pendingConnects.get(configHash)
@@ -166,7 +173,8 @@ export class SSHSessionManager extends EventEmitter {
     }
 
     const connection = new SSHConnection()
-    const entry: { connection: SSHConnection; session: SSHSession; listeners: ConnectionEventListener[] } = { connection, session, listeners: [] }
+    const lifecycle = new SessionLifecycle(session)
+    const entry = { connection, session, lifecycle, listeners: [] as ConnectionEventListener[] }
     this.sessions.set(id, entry)
     if (opts.reuseSession !== false) {
       this.sessionsByProfile.set(configHash, id)
@@ -174,14 +182,16 @@ export class SSHSessionManager extends EventEmitter {
 
     // Forward connection events
     connection.on("event", (event: ConnectionEvent) => {
-      entry.session.lastActivity = Date.now()
-      if (event.type === "connected") {
-        entry.session.status = "connected"
-      } else if (event.type === "disconnected") {
-        entry.session.status = "disconnected"
-      } else if (event.type === "error") {
-        entry.session.status = "error"
-        entry.session.error = (event as { type: "error"; error: string }).error
+      lifecycle.touch()
+      if (entry.session.status !== "closed") {
+        if (event.type === "connected") {
+          entry.session.status = "connected"
+        } else if (event.type === "disconnected") {
+          entry.session.status = "disconnected"
+        } else if (event.type === "error") {
+          entry.session.status = "error"
+          entry.session.error = event.error
+        }
       }
       for (const listener of entry.listeners) {
         listener(event)
@@ -219,6 +229,7 @@ export class SSHSessionManager extends EventEmitter {
     const entry = this.sessions.get(sessionId)
     if (!entry) throw new Error(`Session ${sessionId} not found`)
     log("sm", `Disconnecting session ${sessionId.slice(0, 8)}`)
+    entry.lifecycle.beginClose()
     await entry.connection.disconnect()
     entry.session.status = "closed"
     this.removeSessionEntry(sessionId)
@@ -230,6 +241,7 @@ export class SSHSessionManager extends EventEmitter {
   async disconnectAll(): Promise<void> {
     const promises: Promise<void>[] = []
     for (const [, entry] of this.sessions) {
+      entry.lifecycle.beginClose()
       promises.push(
         entry.connection.disconnect().then(() => {
           entry.session.status = "closed"
@@ -249,8 +261,13 @@ export class SSHSessionManager extends EventEmitter {
     if (entry.session.status !== "connected") {
       throw new Error(`Session ${sessionId} is not connected (status: ${entry.session.status})`)
     }
-    await entry.connection.sendData(data)
-    entry.session.lastActivity = Date.now()
+    const release = entry.lifecycle.acquire()
+    if (!release) throw new Error(`Session ${sessionId} is not connected`)
+    try {
+      await entry.connection.sendData(data)
+    } finally {
+      release()
+    }
   }
 
   /** Resize the terminal for a session */
@@ -309,6 +326,14 @@ export class SSHSessionManager extends EventEmitter {
   /** Get last activity timestamp for a session */
   getLastActivity(sessionId: string): number | undefined {
     return this.sessions.get(sessionId)?.session.lastActivity
+  }
+
+  acquireActivity(sessionId: string): (() => void) | undefined {
+    return this.sessions.get(sessionId)?.lifecycle.acquire()
+  }
+
+  claimIdle(sessionId: string, now: number, timeoutMs: number): boolean {
+    return this.sessions.get(sessionId)?.lifecycle.claimIdle(now, timeoutMs) ?? false
   }
 
   /** Get the underlying SSHConnection for a session (for remote tools / SFTP / exec) */

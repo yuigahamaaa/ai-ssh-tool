@@ -137,3 +137,42 @@ describe("CLI scheduler contract", () => {
     assert.equal(fake.scheduled.command, "rg TODO src")
   })
 })
+
+describe("CLI transfer receipts", () => {
+  for (const scenario of ["unknown", "structured", "no-ack", "success", "reconnect"]) {
+    it(`sends the transfer once and preserves the receipt for ${scenario}`, async t => {
+      const { DaemonClient } = await import("../daemon-client.js")
+      const { handleDaemonTransfer } = await import("../cli/ssh-exec.js")
+      const { TransferOutcomeUnknownError } = await import("../transfer-publication.js")
+      const initial = process.exitCode
+      t.after(() => { process.exitCode = initial })
+      process.exitCode = 0
+      const stdout = t.mock.method(console, "log", () => {})
+      const stderr = t.mock.method(console, "error", () => {})
+      const connect = t.mock.method(DaemonClient.prototype, "connectHostJson", async () => ({ ok: true, data: { sessionId: "fixture" } }))
+      t.mock.method(DaemonClient.prototype, "ensureDaemon", async () => {})
+      t.mock.method(DaemonClient.prototype, "disconnect", () => {})
+      let validations = 0
+      t.mock.method(DaemonClient.prototype, "exec", async (_session: string, command: string) => {
+        assert.equal(command, "echo ok")
+        return ++validations === 1 && scenario === "reconnect" ? { ok: false, error: "socket closed" } : { ok: true }
+      })
+      const unknown = new TransferOutcomeUnknownError("destination /destination; stage /stage; backup /backup", new Error("ECONNRESET"))
+      const send = t.mock.method(DaemonClient.prototype, "send", async (request: import("../ipc-protocol.js").IPCRequest) => {
+        assert.equal(request.action, "transfer")
+        if (scenario === "unknown") return { ok: false, error: unknown.message }
+        if (scenario === "no-ack") throw new Error("ECONNRESET")
+        return { ok: true, data: scenario === "structured"
+          ? { success: false, outcome: "unknown", error: unknown.message }
+          : { success: true } }
+      })
+      await handleDaemonTransfer(["--config-json", "{}", "--action", "upload", "--local", "fixture", "--remote", "/destination"])
+      assert.equal(connect.mock.callCount(), scenario === "reconnect" ? 2 : 1)
+      assert.equal(send.mock.callCount(), 1)
+      assert.equal(process.exitCode, ["success", "reconnect"].includes(scenario) ? 0 : 1)
+      if (scenario === "structured") assert.deepEqual(JSON.parse(String(stdout.mock.calls[0].arguments[0])), { success: false, outcome: "unknown", error: unknown.message })
+      if (scenario === "unknown") assert.ok(stderr.mock.calls.some(call => String(call.arguments[0]).includes(unknown.message)))
+      if (scenario === "no-ack") assert.ok(stderr.mock.calls.some(call => /may have executed.*Verify the destination \/destination/.test(String(call.arguments[0]))))
+    })
+  }
+})

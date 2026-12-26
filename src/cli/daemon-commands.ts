@@ -8,9 +8,9 @@ import { resolve } from "path"
 import { log, logError, printErrorAndLogPath } from "../logger.js"
 import { ProfileManager } from "../profile-manager.js"
 import type { SSHProfile } from "../types.js"
-import type { ScheduleRequest, AgentIdentity, HostIdentity, TaskIntent, TaskCost, TaskUrgency } from "../scheduler/types.js"
+import type { AgentIdentity, TaskIntent, TaskCost, TaskUrgency } from "../scheduler/types.js"
 import { printScheduledResponse, printScheduleError } from "./scheduled-result.js"
-import { profileToLegacyConfigJson, targetIdentityHash } from "../mcp-scheduler-contract.js"
+import { createHostIdentity, createScheduleRequest, profileToLegacyConfigJson, targetIdentityHash } from "../scheduler/connection-contract.js"
 
 interface DaemonCommandClient {
   ensureDaemon(opts?: { debug?: boolean; label?: string }): Promise<void>
@@ -227,22 +227,13 @@ export async function handleDaemonExec(args: string[], deps: DaemonCommandDeps =
     }
 
     const { hostKey, targetHost, targetUser } = hostIdentityFromConfigJson(finalConfigJson)
-    const hostIdentity: HostIdentity = {
-      id: hostKey ?? sessionId.slice(0, 16),
-      profileKey: hostKey ?? sessionId.slice(0, 16),
-      targetHost,
-      targetUser,
-      displayName: profileName ?? configPath ?? "inline",
-    }
+    const hostIdentity = createHostIdentity({ host: targetHost, username: targetUser }, profileName ?? configPath ?? "inline", hostKey ?? sessionId.slice(0, 16))
     const agentIdentity: AgentIdentity = {
       id: `cli-${process.pid}-${Date.now()}`,
       clientType: "cli",
     }
 
-    const scheduleReq: ScheduleRequest = {
-      agent: agentIdentity,
-      host: hostIdentity,
-      sessionId,
+    const scheduleReq = createScheduleRequest(agentIdentity, hostIdentity, sessionId, {
       command: command!,
       cwd,
       reason,
@@ -253,7 +244,7 @@ export async function handleDaemonExec(args: string[], deps: DaemonCommandDeps =
       scheduler,
       timeoutMs: timeout,
       force,
-    }
+    })
 
     log("daemon-cli", `Scheduling: ${command} (scheduler=${scheduler})`)
     const request = scheduleReq as unknown as Record<string, unknown>

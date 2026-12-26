@@ -135,6 +135,7 @@ describe("MCP stdio contracts", () => {
       import { SSHGateway } from "./gateway.js"
       let attempts=0
       SSHGateway.prototype.connectByChain = async function() {
+        this.sessions.acquireActivity = () => () => {}
         this.sessions.getConnection = () => ({
           getHostId: () => "host", getFinalClient: () => ({ sftp(cb) {
             if (++attempts > 1) process.exit(42)
@@ -149,4 +150,63 @@ describe("MCP stdio contracts", () => {
     assert.equal(child.status, 0, child.stderr)
     assert.match(child.stdout, /Verify the destination before retrying/)
   })
+  it("reports a lost upload publication acknowledgement without replaying it", () => {
+    const child = runServer(`
+      import { SSHGateway } from "./gateway.js"
+      import { writeFileSync } from "node:fs"
+      import { join } from "node:path"
+      import { Readable, Writable } from "node:stream"
+      process.chdir(process.env.HOME)
+      writeFileSync(join(process.env.HOME, "source"), "content")
+      const paths = new Map([["/target", Buffer.from("original")]])
+      let publications = 0
+      const sftp = {
+        lstat(path, cb) { this.stat(path, cb) },
+        stat(path, cb) {
+          const data = paths.get(path)
+          if (data) cb(null, { mode: 0o100644, size: data.length })
+          else cb(Object.assign(new Error("missing"), { code: 2 }))
+        },
+        createWriteStream(path) {
+          const chunks = []
+          return new Writable({
+            write(chunk, _encoding, done) { chunks.push(chunk); done() },
+            final(done) { paths.set(path, Buffer.concat(chunks)); done() },
+          })
+        },
+        createReadStream(path) { return Readable.from([paths.get(path)]) },
+        rename(from, to, cb) {
+          paths.set(to, paths.get(from))
+          paths.delete(from)
+          if (to !== "/target") return cb()
+          if (++publications !== 1) process.exit(42)
+          console.error("PUBLICATION_SENT")
+          cb(new Error("ECONNRESET"))
+        },
+        end() {},
+      }
+      SSHGateway.prototype.connectByChain = async function() {
+        this.sessions.acquireActivity = () => () => {}
+        this.sessions.getConnection = () => ({
+          isConnected: () => true, getHostId: () => "host",
+          getFinalClient: () => ({ sftp: cb => cb(null, sftp) }),
+        })
+        return { id: "mock" }
+      }
+      await import("./mcp-server.js")
+    `, [{ name: "ssh_upload", arguments: {
+      local_path: "source", remote_path: "/target", overwrite: "backup",
+      profile_json: JSON.stringify({ id: "test", name: "test", chain: [{ host: "fixture.invalid", auth: { username: "test" } }] }),
+    } }])
+    assert.equal(child.status, 0, child.stderr)
+    assert.equal(child.stderr.match(/PUBLICATION_SENT/g)?.length, 1)
+    const response = child.stdout.trim().split("\n").map(line => JSON.parse(line)).find(record => record.id === 2)
+    assert.equal(response.result.isError, true)
+    const body = JSON.parse(response.result.content[0].text)
+    assert.equal(body.kind, "transfer_result")
+    assert.deepEqual(body.data, { outcome: "unknown" })
+    assert.match(body.error, /destination \/target; stage \/\.ssh-tool-tmp-.*; backup \/target\.bak.*ECONNRESET/)
+    assert.match(body.agentGuidance[0], /Inspect the destination, staging path, and backup/)
+  })
+
 })

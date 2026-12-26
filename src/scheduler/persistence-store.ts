@@ -4,6 +4,22 @@ import type { ScheduledTask, ScheduledTaskStatus, VirtualCwdState } from "./type
 import { getSchedulerDir, getSchedulerTasksDir, getSchedulerStateDir, ensureDir } from "../paths.js"
 
 const SAFE_TASK_ID = /^[A-Za-z0-9_-]+$/
+const TERMINAL = new Set<ScheduledTaskStatus>(["completed", "failed", "cancelled", "timeout", "stale"])
+const RETENTION_MS = 24 * 60 * 60 * 1000
+const CLEANUP_BATCH = 64
+const TEMP_GRACE_MS = 5 * 60_000
+
+// Another local client can be between write and rename while the daemon
+// starts. Only reclaim our own atomic-write names after a grace period.
+function abandonedTemp(file: string, now: number): boolean {
+  const match = /^[\w-]+\.json\.tmp-(\d+)-[a-z0-9]+$/.exec(file)
+  return !!match && now - Number(match[1]) > TEMP_GRACE_MS
+}
+
+function expired(task: ScheduledTask, cutoff: number): boolean {
+  const time = task.finishedAt ?? task.updatedAt ?? 0
+  return TERMINAL.has(task.status) && time > 0 && time < cutoff
+}
 
 export function isSafeTaskId(taskId: string): boolean {
   return typeof taskId === "string" && SAFE_TASK_ID.test(taskId)
@@ -77,6 +93,7 @@ export class PersistenceStore {
   private tasksDir: string
   private stateDir: string
   private durableWrite = false
+  private cleanupHandle?: NodeJS.Immediate
 
   constructor(baseDir?: string) {
     this.baseDir = baseDir
@@ -149,23 +166,64 @@ export class PersistenceStore {
     }
   }
 
-  loadAllTasks(): ScheduledTask[] {
-    if (!existsSync(this.tasksDir)) return []
-    const tasks: ScheduledTask[] = []
-    try {
-      const files = readdirSync(this.tasksDir)
-      for (const file of files) {
-        if (!file.endsWith(".json")) continue
-        try {
-          const content = readFileSync(join(this.tasksDir, file), "utf8")
-          const task = JSON.parse(content) as ScheduledTask
-          if (isSafeTaskId(task?.id) && file === `${task.id}.json`) tasks.push(task)
-        } catch {
-          // corrupted file, skip
+  private *scanTasks(cleanup: boolean): Generator<ScheduledTask> {
+    const now = Date.now()
+    const cutoff = now - RETENTION_MS
+    const deferred: string[] = []
+    let removed = 0
+    let files: string[]
+    try { files = readdirSync(this.tasksDir) } catch { return }
+    for (const file of files) {
+      const path = join(this.tasksDir, file)
+      if (!file.endsWith(".json")) {
+        if (cleanup && abandonedTemp(file, now)) {
+          try { unlinkSync(path) } catch { /* already gone */ }
         }
+        continue
       }
-    } catch {}
-    return tasks
+      let task: ScheduledTask
+      try {
+        task = JSON.parse(readFileSync(path, "utf8"))
+      } catch (error) {
+        // A temporary read error is not evidence of corrupt JSON.
+        if (cleanup && error instanceof SyntaxError) {
+          try { unlinkSync(path) } catch { /* best effort */ }
+        }
+        continue
+      }
+      if (!isSafeTaskId(task?.id) || file !== `${task.id}.json`) continue
+      if (cleanup && expired(task, cutoff)) {
+        if (removed++ < CLEANUP_BATCH) {
+          try { unlinkSync(path) } catch { /* best effort */ }
+        } else deferred.push(task.id)
+        continue
+      }
+      yield task
+    }
+    if (deferred.length) this.drainExpired(deferred, cutoff)
+  }
+
+  private drainExpired(ids: string[], cutoff: number): void {
+    this.cleanupHandle = setImmediate(() => {
+      this.cleanupHandle = undefined
+      for (let i = 0; i < CLEANUP_BATCH && ids.length; i++) {
+        const id = ids.pop()!
+        // A task may have been replaced since the startup scan.
+        const task = this.loadTask(id)
+        if (task?.id === id && expired(task, cutoff)) this.deleteTask(id)
+      }
+      if (ids.length) this.drainExpired(ids, cutoff)
+    })
+    this.cleanupHandle.unref()
+  }
+
+  stopStartupCleanup(): void {
+    if (this.cleanupHandle) clearImmediate(this.cleanupHandle)
+    this.cleanupHandle = undefined
+  }
+
+  loadAllTasks(): ScheduledTask[] {
+    return Array.from(this.scanTasks(false))
   }
 
   deleteTask(taskId: string): void {
@@ -188,10 +246,9 @@ export class PersistenceStore {
    *
    * Returns the number of deleted files.
    */
-  cleanupOldTaskFiles(retentionMs: number = 24 * 60 * 60 * 1000): number {
+  cleanupOldTaskFiles(retentionMs: number = RETENTION_MS): number {
     if (!existsSync(this.tasksDir)) return 0
     const now = Date.now()
-    const terminalStatuses: ScheduledTaskStatus[] = ["completed", "failed", "cancelled", "timeout", "stale"]
     let deleted = 0
     try {
       const files = readdirSync(this.tasksDir)
@@ -204,14 +261,13 @@ export class PersistenceStore {
         try {
           const content = readFileSync(filePath, "utf8")
           const task = JSON.parse(content) as ScheduledTask
-          if (!terminalStatuses.includes(task.status)) continue
-          const ts = task.finishedAt ?? task.updatedAt ?? 0
-          if (ts > 0 && now - ts > retentionMs) {
+          if (expired(task, now - retentionMs)) {
             try { unlinkSync(filePath); deleted++ } catch {}
           }
-        } catch {
-          // Corrupted file: delete to prevent accumulation
-          try { unlinkSync(filePath); deleted++ } catch {}
+        } catch (error) {
+          if (error instanceof SyntaxError) {
+            try { unlinkSync(filePath); deleted++ } catch {}
+          }
         }
       }
     } catch {}
@@ -225,23 +281,23 @@ export class PersistenceStore {
   cleanupTempFiles(): number {
     if (!existsSync(this.tasksDir)) return 0
     let deleted = 0
+    const now = Date.now()
     try {
       const files = readdirSync(this.tasksDir)
       for (const file of files) {
-        if (!file.includes(".tmp-")) continue
+        if (!abandonedTemp(file, now)) continue
         try { unlinkSync(join(this.tasksDir, file)); deleted++ } catch {}
       }
     } catch {}
     return deleted
   }
 
-  restore(): { queued: ScheduledTask[]; stale: ScheduledTask[] } {
-    const all = this.loadAllTasks()
+  restore(options: { cleanup?: boolean } = {}): { queued: ScheduledTask[]; stale: ScheduledTask[] } {
+    if (options.cleanup) this.stopStartupCleanup()
     const queued: ScheduledTask[] = []
     const stale: ScheduledTask[] = []
 
-    for (const task of all) {
-      if (!isSafeTaskId(task.id)) continue
+    for (const task of this.scanTasks(options.cleanup === true)) {
       if (task.status === "queued" && task.durableQueue && task.requestIdentity &&
           !task.startedAt && task.pid == null) {
         queued.push(task)

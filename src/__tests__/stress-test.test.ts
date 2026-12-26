@@ -91,22 +91,33 @@ describe("Stress Tests", () => {
   }
 
   describe("high throughput scheduling", () => {
-    it("schedules 500 tiny tasks without error", () => {
+    it("bounds a 500-task burst, rejects excess work and drains every accepted ID exactly once", async () => {
       const persistence = new PersistenceStore(join(tmpDir, "p"))
       const runner = new FastRunner()
       const s = trackScheduler(new SchedulerService({ persistence, runner, outputStore: new OutputStore(join(tmpDir, "o")), eventLog: new EventLog(join(tmpDir, "events-o")), maxQueueSize: 200, maxTotalRunning: 50 }))
 
+      const accepted: string[] = []
       for (let i = 0; i < 500; i++) {
         const d = s.schedule(makeRequest({
           command: `rg ${i} src`,
           cost: "tiny",
           agent: makeAgent(`agent-${i % 10}`),
         }))
-        assert.ok(d.action === "run_now" || d.action === "queued", `Task ${i} got unexpected action: ${d.action}`)
+        assert.equal(d.action, i < 50 ? "run_now" : i < 250 ? "queued" : "rejected")
+        if (i < 250) accepted.push(d.taskId!)
       }
 
-      const status = s.queueStatus()
-      assert.ok(status.running.length + status.queued.length <= 200 + 50, "Running + queued within limits")
+      for (let i = 0; i < 250; i += 50) {
+        const status = s.queueStatus(undefined, 500)
+        assert.equal(status.running.length, 50)
+        assert.equal(status.queued.length, 200 - i)
+        runner.finishAll()
+        await new Promise<void>(resolve => setImmediate(resolve))
+      }
+      assert.equal(s.queueStatus().running.length + s.queueStatus().queued.length, 0)
+      assert.equal(runner.started.length, 250)
+      assert.deepEqual(new Set(runner.started), new Set(accepted))
+      assert.equal(s.schedule(makeRequest({ command: "echo next" })).action, "run_now")
     })
 
     it("schedules 100 large tasks and processes queue correctly", async () => {
@@ -230,6 +241,8 @@ describe("Stress Tests", () => {
           classification: { intent: "inspect", cost: "tiny", blocking: false, mutates: false, risky: false, source: "auto", reason: "" },
           scheduler: "auto",
           status: i % 4 === 0 ? "running" : "queued",
+          durableQueue: i % 4 !== 0 ? true : undefined,
+          requestIdentity: `request-${i}`,
           updatedAt: Date.now(),
           stdoutTail: "",
           stderrTail: "",

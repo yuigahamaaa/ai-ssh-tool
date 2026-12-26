@@ -209,22 +209,22 @@ describe("SchedulerService", () => {
     assert.equal(b.action, "rejected")
   })
 
-  it("if_busy=run_anyway executes despite blockers", () => {
+  it("if_busy=run_anyway still queues when large-task capacity is full", () => {
     scheduler.schedule(makeRequest({ command: "npm test", cost: "large" }))
     const b = scheduler.schedule(makeRequest({ command: "npm test", cost: "large", agent: makeAgent("b"), ifBusy: "run_anyway" }))
-    assert.equal(b.action, "run_now")
-    assert.equal(runner.started.length, 2)
+    assert.equal(b.action, "queued")
+    assert.equal(runner.started.length, 1)
   })
 
-  it("bypass skips queue but still registered", () => {
+  it("bypass still registers and queues at the large-task capacity limit", () => {
     scheduler.schedule(makeRequest({ command: "npm test", cost: "large" }))
     const b = scheduler.schedule(makeRequest({ command: "npm test", cost: "large", agent: makeAgent("b"), scheduler: "bypass" }))
-    assert.equal(b.action, "run_now")
-    assert.equal(runner.started.length, 2)
+    assert.equal(b.action, "queued")
+    assert.equal(runner.started.length, 1)
 
     const task = scheduler.getTask(b.taskId!)
     assert.equal(task?.scheduler, "bypass")
-    assert.equal(task?.status, "running")
+    assert.equal(task?.status, "queued")
   })
 
   it("task finish persists completed status", async () => {
@@ -538,11 +538,11 @@ describe("SchedulerService", () => {
     assert.equal(b.action, "queued")
   })
 
-  it("ifBusy=run_anyway allows concurrent large in different workdirs", () => {
+  it("ifBusy=run_anyway respects the large-task limit across different workdirs", () => {
     scheduler.schedule(makeRequest({ command: "npm install", intent: "install", cost: "large", cwd: "/repo-a" }))
 
     const b = scheduler.schedule(makeRequest({ command: "npm install", intent: "install", cost: "large", agent: makeAgent("b"), cwd: "/repo-b", ifBusy: "run_anyway" }))
-    assert.equal(b.action, "run_now")
+    assert.equal(b.action, "queued")
   })
 
   it('wrapped cd && python script.py serializes with other large', () => {

@@ -262,7 +262,9 @@ const result = await remoteExec(client, command, { timeout: 30000 });
 
 #### 1. CLI — Scheduler-Aware Execution
 
-Non-interactive CLI commands use the daemon scheduler by default. Use `--scheduler bypass` only as an explicit escape hatch.
+Non-interactive CLI commands use the daemon scheduler. Concurrent clients share a per-target budget of four running commands, including at most one large job by default. Even tiny tasks, `--scheduler bypass` and `if_busy=run_anyway` respect capacity and locks. If the scheduler returns `queued`, wait with the original task ID. Status and cancellation have separate capacity.
+
+An active command, transfer or forward keeps its connection in use. The idle interval starts when the last operation releases the connection. Closing a client does not cancel other clients' jobs.
 
 ```bash
 # Single command
@@ -455,6 +457,8 @@ All MCP file tools return a JSON envelope with `ok`, `kind`, `data`, `error`, an
 - File upload targets: pass `/dir/name.ext` for an exact remote filename, or `/dir/` / an existing remote directory to keep the local basename.
 - File download targets: pass an exact local file path, or an existing/local path ending in `/` to keep the remote basename.
 - Folder downloads treat `local_path` as the destination parent directory. If the extracted folder already exists, `skip`, `rename`, and `backup` are reflected in `action/finalPath/skipped/renamed/backupPath`.
+
+Transfers stage content next to the destination and verify it before publishing. Verification reads back the staged bytes, which adds network traffic for uploads. Budget space for the old and staged copies. Folder overwrite preserves unrelated entries. Backup keeps an existing `.bak` and selects a free suffix. A remote rename can lose its reply. If the outcome is unknown, inspect the reported destination, backup and staging paths before any retry. A replacement involving two renames can briefly leave the destination unavailable.
 - Always use `data.finalPath` for follow-up operations; it may differ from `requestedPath` after directory-target resolution or `rename`.
 
 ---
@@ -852,7 +856,9 @@ node dist/cli/ssh-exec.js --config my-server.json --command "uname -a"
 
 #### 1. CLI 调度感知执行
 
-非交互式 CLI 命令默认走 daemon scheduler。只有明确需要逃生通道时才使用 `--scheduler bypass`。
+非交互式 CLI 命令默认交给守护进程调度。多个客户端共享同一目标的执行额度，默认最多同时运行 4 条命令，其中大型任务最多 1 个。轻量命令、`--scheduler bypass`、`if_busy=run_anyway` 也受容量和锁限制。返回 `queued` 后用原任务号等待。状态查询和取消请求有单独的处理额度。
+
+命令、文件传输和端口转发使用中的连接不会被空闲扫描回收。最后一个操作结束后才开始计算空闲时间。关闭客户端不会取消其他客户端的任务。
 
 ```bash
 # 执行单条命令
@@ -1021,6 +1027,8 @@ node dist/cli/ssh-exec.js daemon bg-exec --config server.json \
 
 - 两个工具都返回 `ok/kind/data/agentGuidance`，其中 `data` 包含 `success`、`action`、`targetType`、`sourcePath`、`requestedPath`、`finalPath`、`size`、`sourceBytes`、`bytesTransferred`、`checksum`、`verification`、`overwriteStrategy`、`skipped`、`overwritten`、`renamed`、`backupPath` 等字段。
 - 覆盖策略是非交互式：`overwrite`（默认）、`skip`、`rename`、`backup`。MCP 里没有 `ask`。
+
+传输先在目标旁暂存和校验，再替换原文件。上传会回读暂存内容，因此会增加网络流量。请为旧版和暂存副本留足空间。目录覆盖保留无关条目，备份遇到已有 `.bak` 时会选用空闲编号。两次改名之间目标路径可能短暂不可用。如果远端改名的回执丢失，先核对返回的目标、备份和暂存路径，确认结果后再决定是否重试。
 - 上传文件目标：传 `/dir/name.ext` 表示精确远端文件名；传 `/dir/` 或已存在远端目录表示保留本地 basename。
 - 下载文件目标：传精确本地文件路径；或传已存在目录 / 以 `/` 结尾路径表示保留远端 basename。
 - 下载文件夹时，`local_path` 是目标父目录。若解压后的同名文件夹已存在，`skip`、`rename`、`backup` 会体现在 `action/finalPath/skipped/renamed/backupPath`。

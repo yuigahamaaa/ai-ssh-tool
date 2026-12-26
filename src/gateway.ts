@@ -81,6 +81,8 @@ export class SSHGateway {
 
   /** 连接成功后探测远端 shell 方言（best-effort，失败静默回退 posix，不阻塞连接）。 */
   private async probeRemoteDialect(session: SSHSession): Promise<void> {
+    const release = this.sessions.acquireActivity(session.id)
+    if (!release) return
     try {
       const connection = this.sessions.getConnection(session.id)
       if (!connection || !connection.isConnected()) return
@@ -88,6 +90,8 @@ export class SSHGateway {
       await detectAndCache(connection.getFinalClient(), host.host, host.port, host.auth.username)
     } catch (err) {
       log("gateway", `dialect probe failed for session ${session.id.slice(0, 8)}: ${(err as Error).message}`)
+    } finally {
+      release()
     }
   }
 
@@ -168,14 +172,23 @@ export class SSHGateway {
     const connection = this.sessions.getConnection(sessionId)
     if (!connection) throw new Error(`Session ${sessionId} not found`)
 
-    const client = connection.getFinalClient()
-    const tools = await createRemoteTools(
-      { sessionId, client, cwd: `~`, sessionKey: connection.getHostId() },
-      this.config.securityPolicy,
-    )
-
-    this.activeTools.set(sessionId, tools)
-    return tools
+    const release = this.sessions.acquireActivity(sessionId)
+    if (!release) throw new Error(`Session ${sessionId} is not connected`)
+    try {
+      const client = connection.getFinalClient()
+      const tools = await createRemoteTools(
+        { sessionId, client, cwd: `~`, sessionKey: connection.getHostId() },
+        this.config.securityPolicy,
+      )
+      if (this.sessions.getSession(sessionId)?.status !== "connected") {
+        tools.dispose()
+        throw new Error(`Session ${sessionId} is not connected`)
+      }
+      this.activeTools.set(sessionId, tools)
+      return tools
+    } finally {
+      release()
+    }
   }
 
   /** Disconnect a session and clean up its tools */

@@ -20,8 +20,9 @@ import { pathToFileURL } from "url"
 import { dirname, resolve, join } from "path"
 import { StringDecoder } from "string_decoder"
 import { SSHGateway } from "./gateway.js"
-import { remoteExec, resolveRemoteCwd } from "./remote-shell.js"
-import { targetIdentityHash } from "./mcp-scheduler-contract.js"
+import { resolveRemoteCwd } from "./remote-shell.js"
+import { ExecTaskManager } from "./exec-task-manager.js"
+import { targetIdentityHash } from "./scheduler/connection-contract.js"
 import { upload, download } from "./file-transfer.js"
 import { PortForwardManager } from "./port-forwarding.js"
 import { enableDebug, log, logError } from "./logger.js"
@@ -78,7 +79,7 @@ const FULL_IPC_SAFE_LIMIT = 8 * 1024 * 1024
 
 /** IPC request lanes. Heavy resource users (exec/transfer/wait) are bounded
  *  independently; light requests are never blocked by them. */
-type RequestLane = "light" | "exec" | "transfer" | "wait"
+type RequestLane = "control" | "light" | "exec" | "transfer" | "wait"
 
 interface DaemonResourceLimits {
   maxInflightPerSocket: number
@@ -336,8 +337,8 @@ function buildLegacyConnectConfig(config: any, name: string) {
   }
 }
 
-function publicTask(task: ScheduledTask): Omit<ScheduledTask, "requestIdentity" | "durableQueue" | "submissionRejected" | "submissionUncertain"> {
-  const { requestIdentity, durableQueue, submissionRejected, submissionUncertain, ...result } = task
+function publicTask(task: ScheduledTask): Omit<ScheduledTask, "requestIdentity" | "durableQueue" | "submissionRejected" | "submissionUncertain" | "connectionKey"> {
+  const { requestIdentity, durableQueue, submissionRejected, submissionUncertain, connectionKey, ...result } = task
   return result
 }
 
@@ -360,6 +361,7 @@ function scheduleResultExitCode(task: ScheduledTask): number {
 
 interface SocketRequestState {
   inflight: number
+  controlInflight: number
   closed: boolean
 }
 
@@ -538,6 +540,7 @@ export class SSHDaemon {
   private pendingConnects = new Map<string, Promise<{ sessionId: string; configHash: string; reused: boolean }>>()
   private startedAt = Date.now()
   private forwardManagers = new Map<string, PortForwardManager>()
+  private directTasks?: ExecTaskManager
   private coordinatorScopes = new Map<string, CoordinatorTaskScope>()
   private coordinatorClientId = randomUUID()
   private coordinatorInstallationId = randomUUID()
@@ -554,6 +557,7 @@ export class SSHDaemon {
   private resourceLimits: DaemonResourceLimits
   private socketRequestStates = new WeakMap<Socket, SocketRequestState>()
   private inflightByLane: Record<RequestLane, number> = {
+    control: 0,
     light: 0,
     exec: 0,
     transfer: 0,
@@ -600,17 +604,22 @@ export class SSHDaemon {
         start: (task, onOutput) => {
           const conn = this.resolveTaskConnection(task)
           if (!conn) return Promise.reject(new Error(`Session ${task.sessionId} not found for scheduled task`))
-          const client = conn.getFinalClient()
-          const handle = execScheduledStreamHandle(
-            client,
-            task.command,
-            task.timeoutMs ?? 120_000,
-            onOutput,
-            (pid) => { task.pid = pid },
-            task.effectiveCwd,
-            conn.getHostId?.() ?? task.hostId,
-          )
-          return Object.assign(handle.promise, { stop: handle.stop })
+          const release = this.acquireSessionActivity(task.sessionId)
+          try {
+            const handle = execScheduledStreamHandle(
+              conn.getFinalClient(),
+              task.command,
+              task.timeoutMs ?? 120_000,
+              onOutput,
+              (pid) => { task.pid = pid },
+              task.effectiveCwd,
+              conn.getHostId?.() ?? task.hostId,
+            )
+            return Object.assign(handle.promise.finally(release), { stop: handle.stop })
+          } catch (err) {
+            release()
+            throw err
+          }
         },
         cancel: (task) => {
           // Backstop cancel: if the scheduler's own background-task
@@ -640,6 +649,7 @@ export class SSHDaemon {
           const hostId = conn.getHostId()
 
           const wrappedCommand = getDialect(hostId).buildBackground(task.command, task.effectiveCwd ? { cwd: task.effectiveCwd } : undefined)
+          const release = this.acquireSessionActivity(task.sessionId)
 
           let currentPid: number | null = null
           let pidCaptured = false
@@ -661,6 +671,7 @@ export class SSHDaemon {
             closed = true
             clearTimers()
             if (stream) { try { stream.close() } catch { /* best-effort */ } }
+            release()
             onClose(code, signal, timedOut)
           }
 
@@ -939,7 +950,13 @@ export class SSHDaemon {
   private requestLane(req: IPCRequest): RequestLane {
     if (req.action === "exec") return "exec"
     if (req.action === "transfer") return "transfer"
-    if (req.action === "waitTask") return "wait"
+    if (req.action === "waitTask" || req.action === "schedule" && !req.params.background) return "wait"
+    if (req.action === "ping" || req.action === "list" || req.action === "queueStatus" ||
+        req.action === "getTaskStatus" || req.action === "getCwd" ||
+        req.action === "cancelTask" || req.action === "dequeueTask" ||
+        req.action === "bgExec" && ["status", "cancel", "list"].includes(req.params.subcommand)) {
+      return "control"
+    }
     return "light"
   }
 
@@ -948,6 +965,7 @@ export class SSHDaemon {
       case "exec": return this.resourceLimits.maxInflightExec
       case "transfer": return this.resourceLimits.maxInflightTransfers
       case "wait": return this.resourceLimits.maxInflightWaits
+      case "control":
       case "light": return Number.MAX_SAFE_INTEGER
     }
   }
@@ -957,21 +975,22 @@ export class SSHDaemon {
   private tryAcquireRequest(socket: Socket, req: IPCRequest): { release: () => void } | { error: string } {
     const state = this.socketRequestStates.get(socket)
     if (!state || state.closed) return { error: "RESOURCE_LIMIT_EXCEEDED: socket is closed" }
-    if (state.inflight >= this.resourceLimits.maxInflightPerSocket) {
+    const lane = this.requestLane(req)
+    const counter = lane === "control" ? "controlInflight" : "inflight"
+    if (state[counter] >= this.resourceLimits.maxInflightPerSocket) {
       return { error: "RESOURCE_LIMIT_EXCEEDED: too many concurrent socket requests; retry shortly" }
     }
-    const lane = this.requestLane(req)
     if (this.inflightByLane[lane] >= this.laneLimit(lane)) {
       return { error: `RESOURCE_LIMIT_EXCEEDED: too many concurrent ${lane} requests; retry shortly` }
     }
-    state.inflight++
+    state[counter]++
     this.inflightByLane[lane]++
     let released = false
     return {
       release: () => {
         if (released) return
         released = true
-        state.inflight--
+        state[counter]--
         this.inflightByLane[lane]--
       },
     }
@@ -988,7 +1007,7 @@ export class SSHDaemon {
 
   private handleConnection(socket: Socket): void {
     this.sockets.add(socket)
-    this.socketRequestStates.set(socket, { inflight: 0, closed: false })
+    this.socketRequestStates.set(socket, { inflight: 0, controlInflight: 0, closed: false })
     const parser = new IPCMessageParser()
 
     socket.on("data", (data) => {
@@ -1186,6 +1205,7 @@ export class SSHDaemon {
       const session = this.gateway.sessions.getSession(existing.sessionId)
       const connection = this.gateway.sessions.getConnection(existing.sessionId)
       if (session?.status === "connected" && connection?.isConnected()) {
+        this.gateway.sessions.acquireActivity(existing.sessionId)?.()
         return { id: req.id, ok: true, data: { sessionId: existing.sessionId, reused: true, configHash } }
       }
       this.sessionMap.delete(configHash)
@@ -1273,17 +1293,25 @@ export class SSHDaemon {
     void scope.finish(outcome).catch(() => {})
   }
 
-  private resolveTaskConnection(task: { sessionId: string; hostId: string }) {
+  private acquireSessionActivity(sessionId: string): () => void {
+    const release = this.gateway.sessions.acquireActivity(sessionId)
+    if (!release) throw new Error(`Session ${sessionId} is not connected`)
+    return release
+  }
+
+  private sessionEntry(sessionId: string): DaemonSession | undefined {
+    return Array.from(this.sessionMap.values()).find(entry => entry.sessionId === sessionId)
+  }
+
+  private resolveTaskConnection(task: { sessionId: string; hostId: string; connectionKey?: string }) {
     const direct = this.gateway.sessions.getConnection(task.sessionId)
-    if (direct && direct.isConnected()) return direct
-    // Tasks are keyed by target identity hash (host/port/user), while
-    // sessionMap is keyed by config hash (which also includes credentials).
-    // Rebinding must therefore scan for an entry whose targetHash matches the
-    // task's hostId — a plain sessionMap.get(task.hostId) would miss every
-    // session because the keys live in different namespaces.
-    const entry =
-      Array.from(this.sessionMap.values()).find((e) => e.targetHash === task.hostId) ??
-      this.sessionMap.get(task.hostId)
+    const pinned = task.connectionKey ? this.sessionMap.get(task.connectionKey) : undefined
+    if (direct?.isConnected() && (!task.connectionKey || pinned?.sessionId === task.sessionId)) return direct
+    // Older records lack a configuration binding. Only an unambiguous
+    // target match can be used for those records.
+    const legacyEntries = task.connectionKey ? [] : Array.from(this.sessionMap.values())
+      .filter(entry => entry.targetHash === task.hostId || entry.configHash === task.hostId)
+    const entry = task.connectionKey ? pinned : legacyEntries.length === 1 ? legacyEntries[0] : undefined
     if (entry) {
       const rebound = this.gateway.sessions.getConnection(entry.sessionId)
       if (rebound && rebound.isConnected()) {
@@ -1332,6 +1360,7 @@ export class SSHDaemon {
       const session = this.gateway.sessions.getSession(existing.sessionId)
       const connection = this.gateway.sessions.getConnection(existing.sessionId)
       if (session?.status === "connected" && connection?.isConnected()) {
+        this.gateway.sessions.acquireActivity(existing.sessionId)?.()
         return { id: req.id, ok: true, data: { sessionId: existing.sessionId, reused: true, configHash } }
       }
       this.sessionMap.delete(configHash)
@@ -1384,25 +1413,40 @@ export class SSHDaemon {
       return { id: req.id, ok: false, error: `Session ${sessionId} not found` }
     }
 
+    let release: (() => void) | undefined
     try {
+      release = this.acquireSessionActivity(sessionId)
       const client = connection.getFinalClient()
-      const result = await remoteExec(client, command, { timeout: timeout ?? 30000, sessionKey: connection.getHostId() })
+      const hostId = this.sessionEntry(sessionId)?.targetHash ?? connection.getHostId()
+      this.directTasks ??= new ExecTaskManager({ scheduler: this.scheduler })
+      const { promise } = this.directTasks.start(client, command, {
+        host: hostId,
+        profileKey: hostId,
+        sessionId,
+        sessionKey: connection.getHostId(),
+        timeout: timeout ?? 30000,
+        ifBusy: "fail",
+      })
+      const result = await promise
       return { id: req.id, ok: true, data: result }
     } catch (err: any) {
-      // Connection might be dead, clean up
-      try {
-        await this.gateway.disconnect(sessionId)
-        this.cleanupSession(sessionId)
-      } catch {
-        // ignore cleanup errors
-      }
+      if (!connection.isConnected()) await this.cleanupDisconnectedSession(sessionId)
       return { id: req.id, ok: false, error: err.message }
+    } finally {
+      release?.()
     }
   }
 
   private async handleSchedule(req: { id: string; params: ScheduleRequest }, submitOnly = false): Promise<IPCResponse> {
     try {
-      const decision = this.scheduler.schedule(req.params)
+      const entry = this.sessionEntry(req.params.sessionId)
+      const prior = !entry && req.params.id ? this.scheduler.getTask(req.params.id) : undefined
+      if (!entry && !prior && this.schedulerCreatedByDaemon) {
+        return { id: req.id, ok: false, error: `Session ${req.params.sessionId} not found` }
+      }
+      const hostId = entry?.targetHash ?? prior?.hostId
+      const params = hostId ? { ...req.params, host: { ...req.params.host, id: hostId, profileKey: hostId } } : req.params
+      const decision = this.scheduler.schedule(params, entry?.configHash ?? prior?.connectionKey)
       if (!submitOnly && decision.action === "run_now" && decision.taskId && !req.params.background) {
         const outcome = await this.waitForScheduleResult(decision.taskId, req.params.timeoutMs ?? 120_000)
         return { id: req.id, ok: true, data: { ...decision, ...outcome, reason: outcome.reason ?? decision.reason } }
@@ -1480,6 +1524,7 @@ export class SSHDaemon {
   }
 
   private async handleSetCwd(req: { id: string; params: { agent: AgentIdentity; host: HostIdentity; cwd: string; sessionId: string } }): Promise<IPCResponse> {
+    let release: (() => void) | undefined
     try {
       const connection = this.gateway.sessions.getConnection(req.params.sessionId)
       if (!connection) {
@@ -1497,12 +1542,16 @@ export class SSHDaemon {
         }
         return { id: req.id, ok: false, error: `Session ${req.params.sessionId} is not connected` }
       }
-      const previousCwd = this.scheduler.resolveCwd(req.params.agent.id, req.params.host.id)
+      release = this.acquireSessionActivity(req.params.sessionId)
+      const hostId = this.sessionEntry(req.params.sessionId)?.targetHash ?? req.params.host.id
+      const previousCwd = this.scheduler.resolveCwd(req.params.agent.id, hostId)
       const cwd = await resolveRemoteCwd(connection.getFinalClient(), req.params.cwd, previousCwd, connection.getHostId())
-      this.scheduler.setCwd(req.params.agent.id, req.params.host.id, cwd)
+      this.scheduler.setCwd(req.params.agent.id, hostId, cwd)
       return { id: req.id, ok: true, data: { success: true, cwd, message: "已设置当前 AI 会话在该 host 上的默认 cwd；不会影响其他 AI。" } }
     } catch (err: any) {
       return { id: req.id, ok: false, error: err.message }
+    } finally {
+      release?.()
     }
   }
 
@@ -1636,9 +1685,11 @@ export class SSHDaemon {
       }
       return { id: req.id, ok: false, error: `Session ${sessionId} is not connected` }
     }
-    const client = connection.getFinalClient()
-    const transferOptions = { ...(options ?? {}), sessionKey: options?.sessionKey ?? connection.getHostId() }
+    let release: (() => void) | undefined
     try {
+      release = this.acquireSessionActivity(sessionId)
+      const client = connection.getFinalClient()
+      const transferOptions = { ...(options ?? {}), sessionKey: options?.sessionKey ?? connection.getHostId() }
       let result
       switch (action) {
         case "upload":
@@ -1652,15 +1703,10 @@ export class SSHDaemon {
       }
       return { id: req.id, ok: true, data: result }
     } catch (err: any) {
-      // Connection might be dead, clean up so the next connectHostJson
-      // call recreates the session instead of reusing a stale one.
-      try {
-        await this.gateway.disconnect(sessionId)
-        await this.cleanupSession(sessionId)
-      } catch {
-        // ignore cleanup errors
-      }
+      if (!connection.isConnected()) await this.cleanupDisconnectedSession(sessionId)
       return { id: req.id, ok: false, error: err.message }
+    } finally {
+      release?.()
     }
   }
 
@@ -1688,7 +1734,7 @@ export class SSHDaemon {
           // target identity hash (not the config hash / sessionId prefix) so
           // that queueStatus filtering and task rebinding share one namespace
           // with MCP/CLI scheduled tasks.
-          const entry = this.sessionMap.get(sessionId) ?? Array.from(this.sessionMap.values()).find(e => e.sessionId === sessionId)
+          const entry = this.sessionEntry(sessionId)
           const hId = entry?.targetHash ?? entry?.configHash ?? sessionId.slice(0, 16)
           const decision = this.scheduler.schedule({
             agent: { id: "daemon-bgexec", clientType: "cli" },
@@ -1697,7 +1743,7 @@ export class SSHDaemon {
             command,
             background: true,
             scheduler: "auto",
-          })
+          }, entry?.configHash)
           return { id: req.id, ok: true, data: { taskId: decision.taskId, status: decision.action, command } }
         }
         case "status": {
@@ -1752,11 +1798,13 @@ export class SSHDaemon {
       }
       return { id: req.id, ok: false, error: `Session ${sessionId} is not connected` }
     }
-    const client = connection.getFinalClient()
+    let release: (() => void) | undefined
     try {
+      release = this.acquireSessionActivity(sessionId)
+      const client = connection.getFinalClient()
       let manager = this.forwardManagers.get(sessionId)
       if (!manager) {
-        manager = new PortForwardManager(client)
+        manager = new PortForwardManager(client, () => this.gateway.sessions.acquireActivity(sessionId))
         this.forwardManagers.set(sessionId, manager)
       }
       switch (subcommand) {
@@ -1788,28 +1836,27 @@ export class SSHDaemon {
     } catch (err: any) {
       // 连接类错误时清理死 session（含 forwardManager.stopAll 释放本地端口），
       // 让下一次 connectHostJson 重建 session 而不是复用僵尸。
-      const msg = err.message ?? ""
-      if (/socket closed|EPIPE|ECONNRESET|not connected|Failed to open|connection lost/i.test(msg)) {
-        try {
-          await this.gateway.disconnect(sessionId)
-          await this.cleanupSession(sessionId)
-        } catch {
-          // ignore cleanup errors
-        }
-      }
+      if (!connection.isConnected()) await this.cleanupDisconnectedSession(sessionId)
       return { id: req.id, ok: false, error: err.message }
+    } finally {
+      release?.()
     }
   }
 
   private sweepIdle(): void {
     const now = Date.now()
     for (const session of this.gateway.listSessions()) {
-      if (session.status === "connected" && now - session.lastActivity > this.idleTimeoutMs) {
+      if (this.gateway.sessions.claimIdle(session.id, now, this.idleTimeoutMs)) {
         console.log(`[daemon] idle timeout: disconnecting ${session.name} (${session.id})`)
         this.gateway.disconnect(session.id).catch((err) => log("daemon", `idle disconnect ${session.id.slice(0, 8)} failed: ${err.message}`))
         this.cleanupSession(session.id)
       }
     }
+  }
+
+  private async cleanupDisconnectedSession(sessionId: string): Promise<void> {
+    try { await this.gateway.disconnect(sessionId) } catch { /* already disconnected */ }
+    await this.cleanupSession(sessionId)
   }
 
   /**
@@ -1832,7 +1879,6 @@ export class SSHDaemon {
     for (const [hash, entry] of this.sessionMap) {
       if (entry.sessionId === sessionId) {
         this.sessionMap.delete(hash)
-        break
       }
     }
   }

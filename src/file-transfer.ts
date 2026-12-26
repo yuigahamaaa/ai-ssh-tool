@@ -8,22 +8,23 @@
  * - Multiple files in one batch
  */
 
-import type { Client, SFTPWrapper } from "ssh2"
+import type { Client, SFTPWrapper, Stats } from "ssh2"
 import { spawn } from "child_process"
-import { createReadStream, createWriteStream, statSync, lstatSync, readdirSync, existsSync, mkdirSync, writeFileSync, readFileSync, renameSync, unlinkSync } from "fs"
+import { createReadStream, createWriteStream, statSync, lstatSync, readdirSync, existsSync, mkdirSync, mkdtempSync, realpathSync, readlinkSync, symlinkSync, writeFileSync } from "fs"
+import { readFile } from "fs/promises"
 import { basename, dirname, join, posix as pathPosix } from "path"
 import { tmpdir } from "os"
 import { createHash, randomUUID } from "crypto"
-import { Transform, pipeline } from "stream"
-import { promisify } from "util"
+import { Readable, Writable, Transform } from "stream"
+import { pipeline } from "stream/promises"
 import iconv from "iconv-lite"
-import { remoteExec } from "./remote-shell.js"
-import { log } from "./logger.js"
 import { shellQuote } from "./shell-quote.js"
 import { getDialect } from "./remote-dialect/index.js"
-import { psQuote } from "./remote-dialect/powershell.js"
+import {
+  TransferDeadline, TransferOutcomeUnknownError, bestEffort, checkOverwrite, confirmedSftpFailure,
+  publishLocal, publishRemote, removeLocal, removeLocalTree, stagingPath, type PathState, type Target,
+} from "./transfer-publication.js"
 
-const pipelineAsync = promisify(pipeline)
 const DEFAULT_FILE_TRANSFER_TIMEOUT_MS = 2 * 60 * 1000
 const DEFAULT_FOLDER_TRANSFER_TIMEOUT_MS = 5 * 60 * 1000
 
@@ -66,6 +67,7 @@ export interface TransferResult {
   size: number
   duration: number
   error?: string
+  outcome?: "unknown"
 }
 
 export interface FolderTransferOptions {
@@ -94,19 +96,6 @@ export interface FolderTransferOptions {
 
 export type OverwriteStrategy = boolean | "ask" | "skip" | "overwrite" | "rename" | "backup"
 
-type OverwriteDecision = {
-  proceed: boolean
-  targetPath: string
-  strategy: OverwriteStrategy
-  existed: boolean
-  renamed?: boolean
-  backupPath?: string
-}
-
-type LocalOverwriteDecision = OverwriteDecision & {
-  requestedPath: string
-}
-
 export interface FileTransferOptions {
   onProgress?: (progress: TransferProgress) => void
   /** File permissions (octal), default: preserve source or 0o644 */
@@ -129,167 +118,25 @@ export interface FileTransferOptions {
   sessionKey?: string
 }
 
-/** Check if a remote path is a directory */
-async function remoteIsDir(client: Client, remotePath: string, sessionKey?: string): Promise<boolean> {
-  // SFTP-only callers may intentionally provide a client without exec. An
-  // explicit remote filename should then be treated as a file target; the
-  // SFTP stat path remains available to overwrite checks below.
-  if (typeof (client as any).exec !== "function") return false
-  const kind = getDialect(sessionKey).kind
-  try {
-    const command =
-      kind === "powershell"
-        ? `if (Test-Path -LiteralPath ${psQuote(remotePath)} -PathType Container) { 'DIR' } else { 'FILE' }`
-        : kind === "cmd"
-          ? `if exist "${remotePath}\\" (echo DIR) else (echo FILE)`
-          : `test -d ${shellQuote(remotePath)} && echo "DIR" || echo "FILE"`
-    const result = await remoteExec(client, command, { timeout: 5000, splitSemicolons: false, sessionKey, force: true })
-    return result.stdout.trim() === "DIR"
-  } catch (error) {
-    throw new Error(`Failed to determine remote path type for ${remotePath}: ${(error as Error).message}`)
-  }
-}
-
-/** Check if a remote path exists */
-async function remotePathExists(client: Client, remotePath: string, sessionKey?: string): Promise<boolean> {
-  if (typeof (client as any).exec !== "function") {
-    // SFTP-only callers open their sole channel in the transfer operation
-    // itself. Do not open a probe channel here (it can be the same mock or
-    // server channel and would double-close it); overwrite detection is
-    // unavailable, so the caller's explicit strategy is applied directly.
-    return false
-  }
-  const kind = getDialect(sessionKey).kind
-  try {
-    const command =
-      kind === "powershell"
-        ? `if (Test-Path -LiteralPath ${psQuote(remotePath)}) { 'YES' } else { 'NO' }`
-        : kind === "cmd"
-          ? `if exist "${remotePath}" (echo YES) else (echo NO)`
-          : `test -e ${shellQuote(remotePath)} && echo "YES" || echo "NO"`
-    const result = await remoteExec(client, command, { timeout: 5000, splitSemicolons: false, sessionKey, force: true })
-    return result.stdout.trim() === "YES"
-  } catch (error) {
-    throw new Error(`Failed to check remote path ${remotePath}: ${(error as Error).message}`)
-  }
-}
-
-/** Check if a remote path is a symbolic link */
-async function remoteIsSymlink(client: Client, remotePath: string, sessionKey?: string): Promise<boolean> {
-  const kind = getDialect(sessionKey).kind
-  try {
-    if (kind === "cmd") return false // cmd 无可靠软链判定
-    const command =
-      kind === "powershell"
-        ? `if ((Get-Item -LiteralPath ${psQuote(remotePath)} -ErrorAction SilentlyContinue).Attributes -band [IO.FileAttributes]::ReparsePoint) { 'YES' } else { 'NO' }`
-        : `test -L ${shellQuote(remotePath)} && echo "YES" || echo "NO"`
-    const result = await remoteExec(client, command, { timeout: 5000, splitSemicolons: false, sessionKey, force: true })
-    return result.stdout.trim() === "YES"
-  } catch (error) {
-    throw new Error(`Failed to check remote symlink ${remotePath}: ${(error as Error).message}`)
-  }
-}
-
-/** 在已 decode 的 Unicode 字符串上转换换行符（安全，无编码损坏风险） */
-function convertLineEndingsString(text: string, fromEol: string, toEol: string): string {
-  if (fromEol === toEol || fromEol === "binary" || toEol === "binary") {
-    return text
-  }
-  // 任何来源都先归一化成纯 \n：\r\n -> \n，孤立 \r（老 Mac CR）-> \n
-  const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n")
-  if (toEol === "lf") {
-    return normalized
-  }
-  if (toEol === "crlf") {
-    return normalized.replace(/\n/g, "\r\n")
-  }
-  return text
-}
-
-/** 检测文本的换行符风格，用于 direct 路径。接受 string 或 Buffer */
-function detectLineEnding(content: Buffer | string): "lf" | "crlf" | "mixed" {
-  const text = typeof content === "string" ? content : content.toString("utf-8")
-  // (?<!\r)\n 用 lookbehind 统计真正的 lf-only，天然处理行首 \n
-  const crlfCount = (text.match(/\r\n/g) || []).length
-  const lfOnlyCount = (text.match(/(?<!\r)\n/g) || []).length
-  if (crlfCount > 0 && lfOnlyCount > 0) return "mixed"
-  if (crlfCount > lfOnlyCount) return "crlf"
-  return "lf"
-}
-
-/** Convert encoding using iconv-lite */
-function convertEncoding(content: Buffer, fromEncoding: string, toEncoding: string): Buffer<ArrayBufferLike> {
-  if (fromEncoding === toEncoding) {
-    return content
-  }
-  
-  try {
-    const decoded = iconv.decode(content, fromEncoding)
-    return iconv.encode(decoded, toEncoding)
-  } catch {
-    return content
-  }
-}
-
-/** string → string 的换行符转换 Transform，配合 iconv.decodeStream/encodeStream 使用 */
 class LineEndingTransform extends Transform {
-  private targetLineEnding: "lf" | "crlf" | "binary"
-  private detectedSourceLineEnding: "lf" | "crlf" | "mixed" | null = null
-  private detectionSample = ""
-  private readonly detectionSampleLimit = 256 * 1024
   private leftover = ""
-  private readonly needsConversion: boolean
 
-  constructor(targetLineEnding: "lf" | "crlf" | "binary") {
-    // iconv.decodeStream 输出 string，Transform 默认会把 string 输入 decode 成 Buffer。
-    // 设置 decodeStrings: false 让 string chunk 保持原样传入 _transform。
-    super({ objectMode: false, decodeStrings: false })
-    this.targetLineEnding = targetLineEnding
-    this.needsConversion = targetLineEnding !== "binary"
+  constructor(private readonly target: "lf" | "crlf" | "binary") {
+    super({ decodeStrings: false, readableObjectMode: true })
   }
 
-  _transform(chunk: any, encoding: any, callback: any) {
-    // iconv.decodeStream 输出 string chunk
-    const str: string = typeof chunk === "string" ? chunk : chunk.toString("utf-8")
-    if (!this.needsConversion) {
-      this.push(str)
-      callback()
-      return
-    }
-
-    // 累积检测样本（前 256KB），crlf/mixed 一旦发现就锁定
-    if (this.detectionSample.length < this.detectionSampleLimit) {
-      const remaining = this.detectionSampleLimit - this.detectionSample.length
-      this.detectionSample += str.slice(0, remaining)
-      const detected = detectLineEnding(this.detectionSample)
-      if (detected === "crlf" || detected === "mixed") {
-        this.detectedSourceLineEnding = detected
-      } else if (!this.detectedSourceLineEnding) {
-        this.detectedSourceLineEnding = detected
-      }
-    }
-
-    // 拼接 leftover + chunk，处理跨 chunk 的 \r\n（\r 在一个 chunk 末尾）
-    let data = this.leftover + str
-    this.leftover = ""
-    if (data.length > 0 && data[data.length - 1] === "\r") {
-      this.leftover = "\r"
-      data = data.slice(0, -1)
-    }
-
-    if (this.detectedSourceLineEnding) {
-      data = convertLineEndingsString(data, this.detectedSourceLineEnding, this.targetLineEnding)
-    }
-    this.push(data)
-    callback()
+  private normalize(text: string): string {
+    return text.replace(/\r\n|\r|\n/g, this.target === "crlf" ? "\r\n" : "\n")
   }
 
-  _flush(callback: any) {
-    if (this.leftover.length > 0 && this.detectedSourceLineEnding) {
-      const output = convertLineEndingsString(this.leftover, this.detectedSourceLineEnding, this.targetLineEnding)
-      this.push(output)
-    }
-    callback()
+  _transform(chunk: string, _encoding: BufferEncoding, callback: (error?: Error | null, data?: string) => void): void {
+    const text = this.leftover + chunk
+    this.leftover = text.endsWith("\r") ? "\r" : ""
+    callback(null, this.normalize(this.leftover ? text.slice(0, -1) : text))
+  }
+
+  _flush(callback: (error?: Error | null, data?: string) => void): void {
+    callback(null, this.normalize(this.leftover))
   }
 }
 
@@ -339,1427 +186,890 @@ function buildTransformChain(options?: FileTransferOptions): Transform[] {
   return chain
 }
 
-/** 按远端方言构造移动/重命名命令 */
-function remoteMoveCommand(src: string, dst: string, sessionKey?: string): string {
-  const kind = getDialect(sessionKey).kind
-  if (kind === "powershell") return `Move-Item -LiteralPath ${psQuote(src)} -Destination ${psQuote(dst)}`
-  if (kind === "cmd") return `move /Y "${src}" "${dst}"`
-  return `mv ${shellQuote(src)} ${shellQuote(dst)}`
-}
-
-/** 远端临时目录：仅 posix 需要远端 tar 临时文件；非 posix 走 SFTP 递归不产生 remoteTmp */
-function remoteTempDir(sessionKey?: string): string {
-  return getDialect(sessionKey).kind === "posix" ? "/tmp" : "."
-}
-
-/** Check overwrite strategy and decide action */
-async function checkOverwrite(
-  client: Client,
-  remotePath: string,
-  options: FileTransferOptions | undefined
-): Promise<OverwriteDecision> {
-  const exists = await remotePathExists(client, remotePath, options?.sessionKey)
-  if (!exists) {
-    return { proceed: true, targetPath: remotePath, strategy: options?.overwrite ?? "overwrite", existed: false }
+function typeOf(mode: number): PathState["type"] {
+  switch (mode & 0o170000) {
+    case 0o100000: return "file"
+    case 0o040000: return "directory"
+    case 0o120000: return "symlink"
+    default: return "other"
   }
+}
 
-  const strategy = options?.overwrite ?? "overwrite"
-  
-  switch (strategy) {
-    case true:
-    case "overwrite":
-      return { proceed: true, targetPath: remotePath, strategy, existed: true }
-    
-    case false:
-    case "skip":
-      log("transfer", `Skipping existing file: ${remotePath}`)
-      return { proceed: false, targetPath: remotePath, strategy, existed: true }
-    
-    case "backup":
-      const backupPath = `${remotePath}.bak`
-      log("transfer", `Backing up existing file: ${remotePath} -> ${backupPath}`)
-      const backupResult = await remoteExec(client, remoteMoveCommand(remotePath, backupPath, options?.sessionKey), { timeout: 5000, splitSemicolons: false, sessionKey: options?.sessionKey, force: true })
-      if (backupResult.code !== 0) {
-        throw new Error(`Failed to back up ${remotePath}: ${backupResult.stderr.trim() || `exit code ${backupResult.code}`}`)
+function localState(path: string): PathState | undefined {
+  try {
+    const stat = lstatSync(path)
+    return {
+      type: typeOf(stat.mode),
+      version: [stat.dev, stat.ino, stat.mode, stat.size, stat.mtimeMs, stat.ctimeMs].join(":"),
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return
+    throw err
+  }
+}
+
+function endSftp(sftp?: SFTPWrapper): void {
+  try { sftp?.end() } catch { /* closing the channel cannot mask a transfer result */ }
+}
+
+async function withSftp<T>(
+  client: Client, deadline: TransferDeadline, use: (sftp: SFTPWrapper) => Promise<T>,
+): Promise<T> {
+  const sftp = await deadline.run("SFTP open", (signal) => new Promise<SFTPWrapper>((resolve, reject) => {
+    client.sftp((err, channel) => {
+      if (signal.aborted || err) {
+        endSftp(channel)
+        if (err) reject(new Error(`Failed to open SFTP: ${err.message}`, { cause: err }))
+      } else {
+        resolve(channel)
       }
-      return { proceed: true, targetPath: remotePath, strategy, existed: true, backupPath }
-    
-    case "rename":
-      let counter = 1
-      let newPath: string
-      do {
-        newPath = `${remotePath}.${counter}`
-        counter++
-      } while (await remotePathExists(client, newPath, options?.sessionKey))
-      log("transfer", `Renaming to avoid overwrite: ${remotePath} -> ${newPath}`)
-      return { proceed: true, targetPath: newPath, strategy, existed: true, renamed: true }
-    
-    case "ask":
-    default:
-      log("transfer", `File exists, defaulting to overwrite: ${remotePath}`)
-      return { proceed: true, targetPath: remotePath, strategy, existed: true }
+    })
+  }))
+  try {
+    return await use(sftp)
+  } finally {
+    endSftp(sftp)
   }
 }
 
-async function resolveRemoteFileTarget(client: Client, localPath: string, remotePath: string, sessionKey?: string): Promise<string> {
-  if (remotePath.endsWith("/")) {
-    return pathPosix.join(remotePath, basename(localPath))
-  }
-  if (await remoteIsDir(client, remotePath, sessionKey)) {
-    return pathPosix.join(remotePath, basename(localPath))
-  }
-  return remotePath
+type SftpCallback<T> = (error: Error | undefined, value: T) => void
+function sftpRequest<T>(deadline: TransferDeadline, stage: string, send: (callback: SftpCallback<T>) => void): Promise<T> {
+  return deadline.run(stage, () => new Promise<T>((resolve, reject) => {
+    send((err, value) => err ? reject(err) : resolve(value))
+  }))
 }
 
-function resolveLocalFileTarget(remotePath: string, localPath: string): string {
-  if (localPath.endsWith("/") || localPath.endsWith("\\")) {
-    return join(localPath, basename(remotePath))
+function sftpCode(err: unknown): unknown {
+  return (err as { code?: unknown })?.code
+}
+
+async function remoteStat(sftp: SFTPWrapper, path: string, deadline: TransferDeadline, follow = true): Promise<Stats | undefined> {
+  // ssh2 implements LSTAT. STAT is sufficient for legacy SFTP adapters exposing only that method.
+  const lstat = (sftp as SFTPWrapper & { lstat?: SFTPWrapper["stat"] }).lstat
+  const inspect = follow ? sftp.stat : lstat ?? sftp.stat
+  try {
+    return await sftpRequest<Stats>(deadline, `SFTP stat ${path}`, (cb) => inspect.call(sftp, path, cb))
+  } catch (error) {
+    if (sftpCode(error) === 2 || sftpCode(error) === "ENOENT") return
+    throw error
   }
-  if (existsSync(localPath) && statSync(localPath).isDirectory()) {
-    return join(localPath, basename(remotePath))
+}
+
+async function remoteState(sftp: SFTPWrapper, path: string, deadline: TransferDeadline): Promise<PathState | undefined> {
+  const stats = await remoteStat(sftp, path, deadline, false)
+  return stats && {
+    type: typeOf(stats.mode),
+    version: [stats.mode, stats.size, stats.mtime, stats.uid, stats.gid].join(":"),
+  }
+}
+
+function checkLocalOverwrite(
+  path: string, strategy: OverwriteStrategy, type: "file" | "directory", deadline: TransferDeadline,
+): Promise<Target> {
+  return checkOverwrite(path, strategy, type, async (candidate) => {
+    deadline.remaining("Local destination preflight")
+    return localState(candidate)
+  })
+}
+
+async function publishRemoteTarget(
+  sftp: SFTPWrapper, stage: string, target: Target, deadline: TransferDeadline,
+  cleanup: (path: string) => Promise<void>,
+): Promise<void> {
+  return publishRemote(stage, target, deadline, (path) => remoteState(sftp, path, deadline),
+    (from, to, phase) => sftpRequest<void>(deadline, phase, (cb) => sftp.rename(from, to, cb)), cleanup)
+}
+
+function remotePath(path: string, sessionKey?: string): string {
+  return getDialect(sessionKey).kind === "posix" ? path : path.replace(/\\/g, "/")
+}
+
+function remoteBasename(path: string, sessionKey?: string): string {
+  return pathPosix.basename(remotePath(path, sessionKey))
+}
+
+function folderTarget(path: string): string {
+  const trimmed = path.replace(/\/+$/, "")
+  const name = pathPosix.basename(trimmed)
+  if (!name || name === "." || name === ".." || /^[A-Za-z]:$/.test(name)) {
+    throw new Error(`Cannot publish a directory at ${path}`)
+  }
+  return trimmed
+}
+
+type TransferBytes = {
+  sourceBytes: number
+  bytesTransferred: number
+  checksum: NonNullable<TransferResult["checksum"]>
+  verification: NonNullable<TransferResult["verification"]>
+  size: number
+}
+
+function byteMeter(progress?: (count: number) => void) {
+  let bytes = 0
+  const hash = createHash("sha256")
+  return {
+    stream: new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        try {
+          bytes += chunk.length
+          hash.update(chunk)
+          progress?.(bytes)
+          callback(null, chunk)
+        } catch (error) {
+          callback(error as Error)
+        }
+      },
+    }),
+    result: () => ({ bytes, digest: hash.digest("hex") }),
+  }
+}
+
+function progressReporter(options: FileTransferOptions | undefined, filename: string, total: number) {
+  if (options?.onProgress && total > 0) {
+    return (transferred: number) => options.onProgress!({
+      filename, transferred, total, percent: Math.min(100, Math.round((transferred / total) * 100)),
+    })
+  }
+}
+
+async function copyAndVerify(
+  readSource: (signal: AbortSignal) => Promise<Readable> | Readable,
+  writeStage: () => Writable, readStage: () => Readable,
+  expected: number, filename: string, direction: "upload" | "download",
+  options: FileTransferOptions | undefined, deadline: TransferDeadline,
+): Promise<TransferBytes> {
+  const input = byteMeter(progressReporter(options, filename, expected))
+  const output = byteMeter()
+  await deadline.run(`${direction} data`, async (signal) => {
+    const source = await readSource(signal)
+    try {
+      signal.throwIfAborted()
+      const transformations = buildTransformChain(options)
+      await pipeline([source, input.stream, ...transformations, output.stream, writeStage()], { signal })
+    } finally {
+      source.destroy()
+    }
+  })
+  const received = input.result()
+  const written = output.result()
+  if (received.bytes !== expected) throw new Error(`Source size changed for ${filename}: expected ${expected}, read ${received.bytes}`)
+
+  const verified = byteMeter()
+  await deadline.run(`${direction} checksum verification`, (signal) =>
+    pipeline(readStage(), verified.stream, new Writable({ write(_data, _encoding, cb) { cb() } }), { signal }))
+  const readBack = verified.result()
+  if (written.bytes !== readBack.bytes || written.digest !== readBack.digest) {
+    throw new Error(`Staged data failed size or checksum verification for ${filename}`)
+  }
+  return {
+    size: received.bytes, sourceBytes: received.bytes, bytesTransferred: written.bytes,
+    checksum: { algorithm: "sha256", source: received.digest, destination: readBack.digest },
+    verification: { sizeMatched: true, checksumMatched: true },
+  }
+}
+
+function uploadData(
+  sftp: SFTPWrapper, source: string, stage: string, deadline: TransferDeadline, options?: FileTransferOptions,
+  onStageOpened?: () => void,
+): Promise<TransferBytes> {
+  const stats = statSync(source)
+  if (!stats.isFile()) throw new Error(`Local path is not a regular file: ${source}`)
+  const size = stats.size
+  const threshold = options?.fileSizeThreshold ?? 10 * 1024 * 1024
+  // For small inputs one read preserves the direct path, with the same conversion and verification as streaming.
+  return copyAndVerify(
+    async (signal) => size <= threshold ? Readable.from([await readFile(source, { signal })]) : createReadStream(source),
+    () => {
+      const stream = sftp.createWriteStream(stage, { flags: "wx", mode: options?.mode ?? stats.mode })
+      if (onStageOpened) stream.once("open", onStageOpened)
+      return stream
+    },
+    () => sftp.createReadStream(stage), size, basename(source), "upload", options, deadline,
+  )
+}
+
+async function downloadData(
+  sftp: SFTPWrapper, source: string, stage: string, deadline: TransferDeadline,
+  options?: FileTransferOptions, sourceStat?: Stats, onStageOpened?: () => void,
+): Promise<TransferBytes> {
+  const stats = sourceStat ?? await remoteStat(sftp, source, deadline)
+  if (!stats) throw new Error(`Remote file not found: ${source}`)
+  if (typeOf(stats.mode) !== "file") throw new Error(`Remote path is not a regular file: ${source}`)
+  return copyAndVerify(
+    () => sftp.createReadStream(source),
+    () => {
+      const stream = createWriteStream(stage, { flags: "wx", mode: options?.mode ?? (stats.mode & 0o777) })
+      if (onStageOpened) stream.once("open", onStageOpened)
+      return stream
+    },
+    () => createReadStream(stage), Number(stats.size), remoteBasename(source, options?.sessionKey), "download", options, deadline,
+  )
+}
+
+function result(
+  source: string, requested: string, target: Target, path: string, type: "directory" | "file",
+  start: number, action: "uploaded" | "downloaded", bytes?: TransferBytes,
+): TransferResult {
+  return {
+    success: true, path, finalPath: target.path, requestedPath: requested, sourcePath: source, targetType: type,
+    action: target.skip ? "skipped" : action, skipped: target.skip, overwriteStrategy: target.strategy,
+    renamed: target.renamed, overwritten: Boolean(target.prior && !target.backupPath && !target.skip),
+    backupPath: target.backupPath, duration: Date.now() - start, size: 0, ...bytes,
+  }
+}
+
+function unlinkRemote(sftp: SFTPWrapper, path: string, deadline: TransferDeadline): Promise<void> {
+  return sftpRequest<void>(deadline, `SFTP unlink ${path}`, (cb) => sftp.unlink(path, cb))
+}
+
+async function uploadFileWithSftp(
+  sftp: SFTPWrapper, localPath: string, requested: string, options: FileTransferOptions | undefined,
+  deadline: TransferDeadline, start: number,
+): Promise<TransferResult> {
+  const remote = remotePath(requested, options?.sessionKey)
+  const strategy = options?.overwrite ?? "overwrite"
+  const inspect = (path: string) => remoteState(sftp, path, deadline)
+  const dest = remote.endsWith("/") || (await inspect(remote))?.type === "directory"
+    ? pathPosix.join(remote, basename(localPath))
+    : remote
+  const target = await checkOverwrite(dest, strategy, "file", inspect)
+  if (target.skip) return result(localPath, requested, target, target.path, "file", start, "uploaded")
+  if (typeof sftp.rename !== "function") throw new Error("SFTP server does not support safe rename")
+
+  const stage = stagingPath(target.path)
+  let owned = false
+  let retainStage = false
+  try {
+    const bytes = await uploadData(sftp, localPath, stage, deadline, options, () => { owned = true })
+    owned = true
+    await publishRemoteTarget(sftp, stage, target, deadline, (path) => unlinkRemote(sftp, path, deadline))
+    retainStage = true // renamed to the destination
+    return result(localPath, requested, target, target.path, "file", start, "uploaded", bytes)
+  } catch (error) {
+    retainStage = error instanceof TransferOutcomeUnknownError
+    throw error
+  } finally {
+    if (owned && !retainStage) await bestEffort(() => unlinkRemote(sftp, stage, deadline))
+  }
+}
+
+export async function uploadFile(
+  client: Client, localPath: string, remotePath: string, options?: FileTransferOptions,
+): Promise<TransferResult> {
+  const start = Date.now()
+  const deadline = new TransferDeadline(options?.timeout ?? DEFAULT_FILE_TRANSFER_TIMEOUT_MS)
+  if (options?.skipSymlinks && lstatSync(localPath).isSymbolicLink()) {
+    const target = { path: remotePath, strategy: options.overwrite ?? "overwrite", skip: true }
+    return result(localPath, remotePath, target, remotePath, "file", start, "uploaded")
+  }
+  statSync(localPath)
+  return withSftp(client, deadline, (sftp) => uploadFileWithSftp(sftp, localPath, remotePath, options, deadline, start))
+}
+
+function resolveLocalFileTarget(source: string, localPath: string, sessionKey?: string): string {
+  if (localPath.endsWith("/") || localPath.endsWith("\\") || (existsSync(localPath) && statSync(localPath).isDirectory())) {
+    return join(localPath, remoteBasename(source, sessionKey))
   }
   return localPath
 }
 
-function sha256Buffer(data: Buffer): string {
-  return createHash("sha256").update(data).digest("hex")
+async function downloadFileWithSftp(
+  sftp: SFTPWrapper, remote: string, requested: string, target: Target,
+  options: FileTransferOptions | undefined, deadline: TransferDeadline, start: number,
+): Promise<TransferResult> {
+  if (options?.skipSymlinks && (await remoteState(sftp, remote, deadline))?.type === "symlink") {
+    return result(remote, requested, { ...target, skip: true }, target.path, "file", start, "downloaded")
+  }
+  const stage = stagingPath(target.path, true)
+  mkdirSync(dirname(target.path), { recursive: true })
+  let owned = false
+  let retainStage = false
+  try {
+    const bytes = await downloadData(sftp, remote, stage, deadline, options, undefined, () => { owned = true })
+    await publishLocal(stage, target, "file", deadline, localState)
+    retainStage = true
+    return result(remote, requested, target, target.path, "file", start, "downloaded", bytes)
+  } catch (error) {
+    retainStage = error instanceof TransferOutcomeUnknownError
+    throw error
+  } finally {
+    if (owned && !retainStage) removeLocal(stage)
+  }
 }
 
-async function sha256File(path: string): Promise<string> {
-  const hash = createHash("sha256")
-  await pipelineAsync(createReadStream(path), hash)
-  return hash.digest("hex")
+async function localFileTarget(source: string, requested: string, deadline: TransferDeadline, options?: FileTransferOptions) {
+  const path = resolveLocalFileTarget(source, requested, options?.sessionKey)
+  return checkLocalOverwrite(path, options?.overwrite ?? "overwrite", "file", deadline)
 }
 
-/**
- * Reject tar members that would escape the extract directory. Defends
- * against malicious/corrupt archives where a member uses `../`, an
- * absolute path, or normalizes outside the target dir. Pure function so
- * it is unit-testable without spawning tar.
- */
+export async function downloadFile(
+  client: Client, remote: string, localPath: string, options?: FileTransferOptions,
+): Promise<TransferResult> {
+  const start = Date.now()
+  const deadline = new TransferDeadline(options?.timeout ?? DEFAULT_FILE_TRANSFER_TIMEOUT_MS)
+  const source = remotePath(remote, options?.sessionKey)
+  const target = await localFileTarget(source, localPath, deadline, options)
+  if (target.skip) return result(remote, localPath, target, target.path, "file", start, "downloaded")
+  return withSftp(client, deadline, (sftp) => downloadFileWithSftp(sftp, source, localPath, target, options, deadline, start))
+}
+
+/** Validate archive paths before invoking the native extractor in a fresh directory. */
 export function assertTarMembersWithin(members: string[], extractDir: string): void {
   const root = pathPosix.resolve(extractDir)
   for (const raw of members) {
     const member = raw.replace(/\r$/, "")
-    if (member === "." || member === "") continue
-    if (member.startsWith("/") || /^[A-Za-z]:/.test(member)) {
+    if (member.includes("\\") || member.startsWith("/") || /^[A-Za-z]:/.test(member) || member.split("/").includes("..")) {
       throw new Error(`Archive member escapes target directory: ${member}`)
     }
     const joined = pathPosix.resolve(root, member)
-    if (joined !== root && !joined.startsWith(root + "/")) {
+    if (joined !== root && !joined.startsWith(root === "/" ? root : root + "/")) {
       throw new Error(`Archive member escapes target directory: ${member}`)
     }
   }
 }
 
-interface TransferScope {
-  localTempFiles: string[]
-  remoteTempPaths: string[]
-  childProcs: Set<import("child_process").ChildProcess>
-  streams: Set<{ destroy: () => void }>
-}
-
-function createTransferScope(): TransferScope {
-  return { localTempFiles: [], remoteTempPaths: [], childProcs: new Set(), streams: new Set() }
-}
-
-function cleanupTransferScope(scope: TransferScope, client: Client): Promise<void> {
-  for (const child of scope.childProcs) {
-    if (child.exitCode === null) {
-      try { child.kill("SIGKILL") } catch { /* best-effort */ }
-    }
-  }
-  scope.childProcs.clear()
-  for (const stream of scope.streams) {
-    try { stream.destroy() } catch { /* best-effort */ }
-  }
-  scope.streams.clear()
-  for (const file of scope.localTempFiles) {
-    try { if (existsSync(file)) unlinkSync(file) } catch { /* best-effort */ }
-  }
-  scope.localTempFiles = []
-  const cleanups: Promise<unknown>[] = []
-  for (const remote of scope.remoteTempPaths) {
-    cleanups.push(remoteExec(client, `rm -f ${shellQuote(remote)}`, { timeout: 10000, splitSemicolons: false, force: true }).catch(() => {}))
-  }
-  scope.remoteTempPaths = []
-  return Promise.allSettled(cleanups).then(() => {})
-}
-
-/** Subprocess spawner used for local tar operations. */
 let tarSpawn: typeof spawn = spawn
 
-/**
- * Test seam: replace the subprocess spawner used for local tar operations,
- * so tests can observe/hang/kill tar children deterministically. Passing
- * null restores the default `child_process.spawn`.
- */
+/** Local tar subprocess seam for resource and timeout tests. */
 export function setTarSpawn(spawnFn: typeof spawn | null): void {
   tarSpawn = spawnFn ?? spawn
 }
 
-/** Run tar asynchronously; kills the child on timeout. Resolves on exit. */
-function runTar(args: string[], opts: { timeout: number; scope: TransferScope }): Promise<{ code: number; stderr: string }> {
-  return new Promise((resolve) => {
-    const child = tarSpawn("tar", args, { stdio: ["ignore", "ignore", "pipe"] })
-    opts.scope.childProcs.add(child)
-    let stderr = ""
-    child.stderr?.on("data", (d: Buffer) => { stderr += d.toString() })
-    let settled = false
-    let timer: ReturnType<typeof setTimeout> | null = null
-    let killTimer: ReturnType<typeof setTimeout> | null = null
-    const finish = (code: number): void => {
-      if (settled) return
-      settled = true
-      if (timer) clearTimeout(timer)
-      // Only cancel the SIGKILL backstop once the child has actually exited
-      // (close/error path). On the timeout path (code 124) the child may still
-      // be alive and needs the 500ms SIGKILL follow-up.
-      if (code !== 124 && killTimer) clearTimeout(killTimer)
-      opts.scope.childProcs.delete(child)
-      resolve({ code, stderr })
-    }
-    timer = setTimeout(() => {
-      try { child.kill("SIGTERM") } catch { /* best-effort */ }
-      killTimer = setTimeout(() => { try { child.kill("SIGKILL") } catch { /* best-effort */ } }, 500)
-      finish(124)
-    }, opts.timeout)
-    child.on("error", (err: Error) => {
-      // stderr is often empty when the binary is missing; keep the OS error.
-      if (!stderr) stderr = err.message
-      finish(1)
-    })
-    child.on("close", (code: number | null) => finish(code ?? 1))
-  })
-}
+type CommandResult = { code: number; stdout: string; stderr: string }
 
-/** Run tar and capture stdout lines (for `-tzf` listing). */
-function runTarList(args: string[], opts: { timeout: number; scope: TransferScope }): Promise<{ code: number; stderr: string; members: string[] }> {
-  return new Promise((resolve) => {
-    const child = tarSpawn("tar", args, { stdio: ["ignore", "pipe", "pipe"] })
-    opts.scope.childProcs.add(child)
+function runTar(args: string[], deadline: TransferDeadline): Promise<CommandResult> {
+  return deadline.run("Local tar", (signal) => new Promise((resolve, reject) => {
+    const useProcessGroup = tarSpawn === spawn && process.platform !== "win32"
+    const child = tarSpawn("tar", args, { stdio: ["ignore", "pipe", "pipe"], detached: useProcessGroup })
+    const kill = (signal: NodeJS.Signals) => {
+      try {
+        if (useProcessGroup && child.pid) process.kill(-child.pid, signal)
+        else child.kill(signal)
+      } catch { /* child may have exited */ }
+    }
     let stdout = ""
     let stderr = ""
-    child.stdout?.on("data", (d: Buffer) => { stdout += d.toString() })
-    child.stderr?.on("data", (d: Buffer) => { stderr += d.toString() })
-    let settled = false
-    let timer: ReturnType<typeof setTimeout> | null = null
-    let killTimer: ReturnType<typeof setTimeout> | null = null
-    const finish = (code: number): void => {
-      if (settled) return
-      settled = true
-      if (timer) clearTimeout(timer)
-      // Only cancel the SIGKILL backstop once the child has actually exited
-      // (close/error path). On the timeout path (code 124) the child may still
-      // be alive and needs the 500ms SIGKILL follow-up.
-      if (code !== 124 && killTimer) clearTimeout(killTimer)
-      opts.scope.childProcs.delete(child)
-      resolve({ code, stderr, members: stdout.split("\n").filter((l) => l.trim() !== "") })
+    let backstop: ReturnType<typeof setTimeout> | undefined
+    const stop = () => {
+      if (backstop) return
+      kill("SIGTERM")
+      backstop = setTimeout(() => kill("SIGKILL"), 500)
+      backstop.unref()
     }
-    timer = setTimeout(() => {
-      try { child.kill("SIGTERM") } catch { /* best-effort */ }
-      killTimer = setTimeout(() => { try { child.kill("SIGKILL") } catch { /* best-effort */ } }, 500)
-      finish(124)
-    }, opts.timeout)
-    child.on("error", (err: Error) => {
-      // stderr is often empty when the binary is missing; keep the OS error.
-      if (!stderr) stderr = err.message
-      finish(1)
-    })
-    child.on("close", (code: number | null) => finish(code ?? 1))
-  })
-}
-
-function checkLocalOverwrite(localPath: string, options: FileTransferOptions | undefined): LocalOverwriteDecision {
-  const strategy = options?.overwrite ?? "overwrite"
-  if (!existsSync(localPath)) {
-    return { proceed: true, targetPath: localPath, requestedPath: localPath, strategy, existed: false }
-  }
-
-  switch (strategy) {
-    case false:
-    case "skip":
-      log("transfer", `Skipping existing file: ${localPath}`)
-      return { proceed: false, targetPath: localPath, requestedPath: localPath, strategy, existed: true }
-
-    case "backup": {
-      const backupPath = `${localPath}.bak`
-      log("transfer", `Backing up existing file: ${localPath} -> ${backupPath}`)
-      try {
-        if (existsSync(backupPath)) {
-          unlinkSync(backupPath)
-        }
-        renameSync(localPath, backupPath)
-      } catch (e) {
-        throw new Error(`Backup failed for ${localPath}: ${(e as Error).message}`)
+    signal.addEventListener("abort", stop, { once: true })
+    const finish = () => {
+      clearTimeout(backstop)
+      signal.removeEventListener("abort", stop)
+    }
+    child.stdout?.setEncoding?.("utf8")
+    child.stdout?.on("data", (data: Buffer | string) => {
+      if (backstop) return
+      stdout += data.toString()
+      if (stdout.length > 10 * 1024 * 1024) {
+        stop()
+        reject(new Error("Tar listing exceeded the output limit"))
       }
-      return { proceed: true, targetPath: localPath, requestedPath: localPath, strategy, existed: true, backupPath }
-    }
-
-    case "rename": {
-      let counter = 1
-      let newPath: string
-      do {
-        newPath = `${localPath}.${counter}`
-        counter++
-      } while (existsSync(newPath))
-      log("transfer", `Renaming local target to avoid overwrite: ${localPath} -> ${newPath}`)
-      return { proceed: true, targetPath: newPath, requestedPath: localPath, strategy, existed: true, renamed: true }
-    }
-
-    case true:
-    case "overwrite":
-    case "ask":
-    default:
-      return { proceed: true, targetPath: localPath, requestedPath: localPath, strategy, existed: true }
-  }
+    })
+    child.stderr?.on("data", (data: Buffer) => { if (stderr.length < 65536) stderr += data.toString() })
+    child.once("error", (error) => { finish(); reject(error) })
+    child.once("close", (code) => { finish(); resolve({ code: code ?? 1, stdout, stderr }) })
+  }))
 }
 
-function validateCompressionLevel(level: number | undefined): number {
-  const value = level ?? 6
-  if (!Number.isInteger(value) || value < 1 || value > 9) {
+function execTarCommand(client: Client, command: string, deadline: TransferDeadline, stage: string): Promise<CommandResult> {
+  // Only POSIX tar uses exec. Keep timeout cancellation and late-channel cleanup local to the transfer.
+  return deadline.run(stage, (signal) => new Promise((resolve, reject) => {
+    client.exec(command, (err, channel) => {
+      if (err) { reject(err); return }
+      const close = () => { try { channel.close() } catch { /* already closed */ } }
+      channel.on("error", reject)
+      if (signal.aborted) { close(); return }
+      signal.addEventListener("abort", close, { once: true })
+      let stdout = ""
+      let stderr = ""
+      channel.on("data", (data) => { if (stdout.length < 65536) stdout += data.toString() })
+      channel.stderr.on("data", (data) => { if (stderr.length < 65536) stderr += data.toString() })
+      channel.on("close", (code) => {
+        signal.removeEventListener("abort", close)
+        if (code === undefined) reject(new Error(`${stage}: SSH channel closed without confirmation`))
+        else resolve({ code, stdout, stderr })
+      })
+    })
+  }))
+}
+
+function commandOK(result: CommandResult, stage: string): void {
+  if (result.code !== 0) throw new Error(`${stage}: ${result.stderr.trim() || `exit code ${result.code}`}`)
+}
+
+function validateCompressionLevel(level = 6): number {
+  if (!Number.isInteger(level) || level < 1 || level > 9) {
     throw new Error(`compressionLevel must be an integer from 1 to 9 (got: ${level})`)
   }
-  return value
+  return level
 }
 
-function checkLocalDirectoryOverwrite(directoryPath: string, options: FolderTransferOptions | undefined): LocalOverwriteDecision {
-  return checkLocalOverwrite(directoryPath, options as FileTransferOptions | undefined)
+function stageDirectory(sftp: SFTPWrapper, stage: string, deadline: TransferDeadline): Promise<void> {
+  return sftpRequest<void>(deadline, `SFTP mkdir ${stage}`, (cb) => sftp.mkdir(stage, { mode: 0o700 }, cb))
 }
 
-// --- 非 posix 方言的 SFTP 递归目录传输（替代远端 tar 链） ---
-
-/** 归一化远端路径为 SFTP 友好的正斜杠形式（去尾部斜杠） */
-function normalizeRemoteSftpPath(p: string): string {
-  const normalized = p.replace(/\\/g, "/").replace(/\/+$/, "")
-  return normalized || "/"
-}
-
-/** 打开 SFTP 会话，超时覆盖 ssh2 的 channel-open 阶段。 */
-function openSftp(client: Client, timeoutMs?: number): Promise<SFTPWrapper> {
-  return new Promise((resolve, reject) => {
-    let settled = false
-    const timer = timeoutMs && timeoutMs > 0
-      ? setTimeout(() => {
-          settled = true
-          reject(new Error(`SFTP open timed out after ${timeoutMs}ms`))
-        }, timeoutMs)
-      : null
-    const finish = (fn: () => void): void => {
-      if (settled) return
-      settled = true
-      if (timer) clearTimeout(timer)
-      fn()
-    }
-    try {
-      client.sftp(async (err, sftp) => {
-        if (settled) {
-          try { sftp?.end() } catch {}
-          return
-        }
-        if (err) finish(() => reject(err))
-        else finish(() => resolve(sftp))
-      })
-    } catch (error) {
-      finish(() => reject(error instanceof Error ? error : new Error(String(error))))
-    }
-  })
-}
-
-function sftpRename(sftp: SFTPWrapper, source: string, destination: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const rename = (sftp as any).rename
-    if (typeof rename !== "function") {
-      reject(new Error("SFTP server does not support atomic rename"))
-      return
-    }
-    rename.call(sftp, source, destination, (error: Error | undefined) => error ? reject(error) : resolve())
-  })
-}
-
-function sftpUnlink(sftp: SFTPWrapper, path: string): Promise<void> {
-  return new Promise((resolve) => {
-    const unlink = (sftp as any).unlink
-    if (typeof unlink !== "function") { resolve(); return }
-    unlink.call(sftp, path, () => resolve())
-  })
-}
-
-/** 递归 mkdir：逐级创建；已存在（stat 为目录）则忽略；盘符段（如 C:）跳过 */
-async function sftpMkdirP(sftp: SFTPWrapper, dir: string): Promise<void> {
-  const parts = dir.split("/").filter(Boolean)
-  let cur = dir.startsWith("/") ? "/" : ""
-  for (const part of parts) {
-    if (/^[A-Za-z]:$/.test(part)) {
-      cur = part
-      continue
-    }
-    cur = cur === "/" ? `/${part}` : cur ? `${cur}/${part}` : part
-    await new Promise<void>((resolve, reject) => {
-      ;(sftp.mkdir as any)(cur, (err: any) => {
-        if (!err) return resolve()
-        sftp.stat(cur, (statErr: any, st: any) => {
-          if (!statErr && typeof st?.isDirectory === "function" && st.isDirectory()) return resolve()
-          reject(err)
-        })
-      })
-    })
+async function makeRemoteParents(sftp: SFTPWrapper, path: string, deadline: TransferDeadline): Promise<void> {
+  if (path === "." || path === "/" || /^[A-Za-z]:\/?$/.test(path)) return
+  const isDirectory = async (entry: PathState | undefined) => {
+    if (entry?.type === "directory") return true
+    if (entry?.type !== "symlink") return false
+    // An existing parent link (for example macOS /tmp) may resolve to
+    // a directory. Publication still uses no-follow checks for the final path.
+    const target = await remoteStat(sftp, path, deadline)
+    return target !== undefined && typeOf(target.mode) === "directory"
+  }
+  const existing = await remoteState(sftp, path, deadline)
+  if (await isDirectory(existing)) return
+  if (existing) throw new Error(`Remote parent is not a directory: ${path}`)
+  await makeRemoteParents(sftp, pathPosix.dirname(path), deadline)
+  try {
+    await stageDirectory(sftp, path, deadline)
+  } catch (error) {
+    if (!confirmedSftpFailure(error) || !await isDirectory(await remoteState(sftp, path, deadline))) throw error
   }
 }
 
-/** SFTP 递归列目录，返回相对路径列表（含子目录） */
-async function sftpReadDirRecursive(sftp: SFTPWrapper, dir: string): Promise<string[]> {
-  const list = await new Promise<Array<{ filename: string; attrs: { isDirectory(): boolean; isSymbolicLink(): boolean } }>>(
-    (resolve, reject) => {
-      sftp.readdir(dir, (err, entries) => (err ? reject(err) : resolve(entries as any)))
-    },
-  )
-  const out: string[] = []
-  for (const it of list) {
-    if (it.attrs.isDirectory()) {
-      const sub = await sftpReadDirRecursive(sftp, dir === "/" ? `/${it.filename}` : `${dir}/${it.filename}`)
-      out.push(...sub.map((s) => `${it.filename}/${s}`))
+function isSafeName(name: string, windows: boolean): boolean {
+  return Boolean(name && name !== "." && name !== ".." && !name.includes("/") &&
+    !name.includes("\0") && (!windows || (!name.includes("\\") && !name.includes(":") &&
+      !/[. ]$/.test(name) && !/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(name))))
+}
+
+async function readRemoteDirectory(sftp: SFTPWrapper, path: string, deadline: TransferDeadline) {
+  const list = await sftpRequest<import("ssh2").DirEntry[]>(deadline, `SFTP readdir ${path}`, (cb) => sftp.readdir(path, cb))
+  return list.filter(({ filename }) => filename !== "." && filename !== "..")
+}
+
+async function removeRemoteTree(sftp: SFTPWrapper, path: string, deadline: TransferDeadline, windows = false): Promise<void> {
+  for (const entry of await readRemoteDirectory(sftp, path, deadline)) {
+    if (!isSafeName(entry.filename, windows)) throw new Error(`Unsafe SFTP cleanup entry: ${entry.filename}`)
+    const child = pathPosix.join(path, entry.filename)
+    // Recheck with LSTAT before recursing. Symlinks are unlinked, never followed.
+    if ((await remoteState(sftp, child, deadline))?.type === "directory") {
+      await removeRemoteTree(sftp, child, deadline, windows)
     } else {
-      out.push(it.filename)
+      await unlinkRemote(sftp, child, deadline)
     }
   }
-  return out
+  await sftpRequest<void>(deadline, `SFTP rmdir ${path}`, (cb) => sftp.rmdir(path, cb))
 }
 
 /**
- * SFTP 递归上传（非 posix 方言分支）：本地目录 → 远端目录，逐文件复用 uploadFile
- * （转码/换行符/校验/进度行为与文件级一致）。
+ * Overlay the new tree on the old one without opening the active destination
+ * for write. Descend only through directories, never through a symlink in
+ * either tree. A conflicting incoming node wins, as it did during overwrite.
  */
-async function uploadFolderSftp(
-  client: Client,
-  localPath: string,
-  remotePath: string,
-  options?: FolderTransferOptions,
-): Promise<TransferResult> {
-  const startTime = Date.now()
-  const root = normalizeRemoteSftpPath(remotePath)
-
-  const sftp = await openSftp(client, options?.timeout)
-  try {
-    await sftpMkdirP(sftp, root)
-  } finally {
-    try { sftp.end() } catch { /* best-effort */ }
+async function mergeMissingEntries(
+  original: string, staged: string, deadline: TransferDeadline,
+  ops: {
+    inspect: (path: string) => Promise<PathState | undefined>
+    list: (path: string) => Promise<string[]>
+    join: (root: string, name: string) => string
+    mkdir: (path: string) => Promise<void>
+    copy: (source: string, destination: string, type: PathState["type"]) => Promise<void>
+    windows: boolean
+  },
+): Promise<void> {
+  const snapshot: Array<{ path: string; state: PathState }> = []
+  const walk = async (oldDir: string, newDir: string): Promise<void> => {
+    deadline.remaining("Directory merge")
+    const state = await ops.inspect(oldDir)
+    if (state?.type !== "directory") throw new Error(`Directory changed during transfer: ${oldDir}`)
+    snapshot.push({ path: oldDir, state })
+    for (const name of await ops.list(oldDir)) {
+      if (!isSafeName(name, ops.windows)) throw new Error(`Unsafe directory entry: ${name}`)
+      const source = ops.join(oldDir, name)
+      const destination = ops.join(newDir, name)
+      const prior = await ops.inspect(source)
+      if (!prior) throw new Error(`Directory entry disappeared during transfer: ${source}`)
+      const incoming = await ops.inspect(destination)
+      if (prior.type === "directory" && (!incoming || incoming.type === "directory")) {
+        if (!incoming) await ops.mkdir(destination)
+        await walk(source, destination)
+      } else if (!incoming) {
+        snapshot.push({ path: source, state: prior })
+        await ops.copy(source, destination, prior.type)
+      }
+    }
   }
+  await walk(original, staged)
+  for (const { path, state } of snapshot) {
+    const current = await ops.inspect(path)
+    if (state.type !== current?.type || state.version !== current.version) {
+      throw new Error(`Directory changed during transfer: ${path}`)
+    }
+  }
+}
 
-  // 收集本地文件（相对路径 + 绝对路径 + 字节数），处理 skipSymlinks/followSymlinks
-  const entries: Array<{ rel: string; abs: string; size: number }> = []
-  const walk = (dir: string, rel: string): void => {
-    for (const ent of readdirSync(dir, { withFileTypes: true })) {
-      const abs = join(dir, ent.name)
-      const childRel = rel ? `${rel}/${ent.name}` : ent.name
-      if (ent.isSymbolicLink()) {
-        if (options?.followSymlinks) {
-          const st = statSync(abs)
-          if (st.isDirectory()) walk(abs, childRel)
-          else entries.push({ rel: childRel, abs, size: st.size })
+function mergeLocalTree(original: string, staged: string, deadline: TransferDeadline): Promise<void> {
+  return mergeMissingEntries(original, staged, deadline, {
+    inspect: async (path) => { deadline.remaining("Local directory merge"); return localState(path) },
+    list: async (path) => readdirSync(path),
+    join, mkdir: async (path) => { mkdirSync(path) },
+    windows: process.platform === "win32",
+    copy: async (from, to, type) => {
+      if (type === "symlink") {
+        symlinkSync(readlinkSync(from), to)
+      } else if (type === "file") {
+        const stat = lstatSync(from)
+        if (!stat.isFile()) throw new Error(`Old local file changed type: ${from}`)
+        await copyAndVerify(() => createReadStream(from), () => createWriteStream(to, { flags: "wx", mode: stat.mode }),
+          () => createReadStream(to), stat.size, basename(from), "download", undefined, deadline)
+      } else {
+        throw new Error(`Cannot safely preserve special file: ${from}`)
+      }
+    },
+  })
+}
+
+function mergeRemoteTree(sftp: SFTPWrapper, original: string, staged: string, deadline: TransferDeadline, windows: boolean): Promise<void> {
+  const links = sftp as SFTPWrapper & {
+    readlink?(path: string, cb: SftpCallback<string>): void
+    symlink?(target: string, path: string, cb: SftpCallback<void>): void
+  }
+  return mergeMissingEntries(original, staged, deadline, {
+    inspect: (path) => remoteState(sftp, path, deadline),
+    list: async (path) => (await readRemoteDirectory(sftp, path, deadline)).map((entry) => entry.filename),
+    join: pathPosix.join, mkdir: (path) => stageDirectory(sftp, path, deadline), windows,
+    copy: async (from, to, type) => {
+      if (type === "symlink" && links.readlink && links.symlink) {
+        const target = await sftpRequest<string>(deadline, `SFTP readlink ${from}`, (cb) => links.readlink!(from, cb))
+        await sftpRequest<void>(deadline, `SFTP symlink ${to}`, (cb) => links.symlink!(target, to, cb))
+      } else if (type === "file") {
+        const stats = await remoteStat(sftp, from, deadline, false)
+        if (!stats || typeOf(stats.mode) !== "file") throw new Error(`Old remote file changed type: ${from}`)
+        await copyAndVerify(() => sftp.createReadStream(from),
+          () => sftp.createWriteStream(to, { flags: "wx", mode: stats.mode & 0o777 }),
+          () => sftp.createReadStream(to), stats.size, pathPosix.basename(from), "upload", undefined, deadline)
+      } else {
+        throw new Error(`Cannot safely preserve old remote entry: ${from}`)
+      }
+    },
+  })
+}
+
+function folderProgress(options: FolderTransferOptions | undefined, label: string) {
+  return options?.onProgress && ((p: TransferProgress) => options.onProgress!({ ...p, filename: label }))
+}
+
+function directoryBytes() {
+  let sourceBytes = 0
+  let bytesTransferred = 0
+  return {
+    add(file: TransferBytes) { sourceBytes += file.sourceBytes; bytesTransferred += file.bytesTransferred },
+    result(): TransferBytes {
+      return { sourceBytes, bytesTransferred, size: sourceBytes, checksum: { algorithm: "sha256" },
+        verification: { sizeMatched: true, checksumMatched: true } }
+    },
+  }
+}
+
+async function uploadFolderTree(
+  sftp: SFTPWrapper, local: string, stage: string, deadline: TransferDeadline, options?: FolderTransferOptions,
+): Promise<TransferBytes> {
+  const totals = directoryBytes()
+  const ancestors = new Set<string>()
+  const walk = async (dir: string, target: string, prefix: string): Promise<void> => {
+    deadline.remaining("Local directory traversal")
+    const real = realpathSync(dir)
+    if (ancestors.has(real)) throw new Error(`Symbolic link cycle: ${dir}`)
+    ancestors.add(real)
+    try {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        deadline.remaining("Local directory traversal")
+        if (!isSafeName(entry.name, true)) throw new Error(`Unsafe Windows destination name: ${entry.name}`)
+        if (entry.isSymbolicLink() && (options?.skipSymlinks || !options?.followSymlinks)) continue
+        const source = join(dir, entry.name)
+        const destination = pathPosix.join(target, entry.name)
+        const rel = prefix + entry.name
+        if (statSync(source).isDirectory()) {
+          await stageDirectory(sftp, destination, deadline)
+          await walk(source, destination, rel + "/")
+        } else {
+          totals.add(await uploadData(sftp, source, destination, deadline, {
+            ...options, onProgress: folderProgress(options, rel),
+          }))
         }
-        // skipSymlinks 或未 follow：跳过
+      }
+    } finally {
+      ancestors.delete(real)
+    }
+  }
+  await walk(local, stage, "")
+  return totals.result()
+}
+
+async function downloadFolderTree(
+  sftp: SFTPWrapper, remote: string, stage: string, deadline: TransferDeadline, options?: FolderTransferOptions,
+): Promise<TransferBytes> {
+  const totals = directoryBytes()
+  const walk = async (dir: string, local: string, prefix: string): Promise<void> => {
+    for (const entry of await readRemoteDirectory(sftp, dir, deadline)) {
+      deadline.remaining("Remote directory traversal")
+      if (!isSafeName(entry.filename, true)) throw new Error(`Unsafe SFTP entry: ${entry.filename}`)
+      const source = pathPosix.join(dir, entry.filename)
+      const destination = join(local, entry.filename)
+      const rel = prefix + entry.filename
+      const stats = await remoteStat(sftp, source, deadline, false)
+      if (!stats) throw new Error(`SFTP entry disappeared: ${source}`)
+      if (typeOf(stats.mode) === "symlink") {
+        if (options?.skipSymlinks) continue
+        if (options?.followSymlinks) throw new Error(`Following remote directory symlinks over SFTP is unsupported: ${source}`)
         continue
       }
-      if (ent.isDirectory()) walk(abs, childRel)
-      else entries.push({ rel: childRel, abs, size: statSync(abs).size })
+      if (typeOf(stats.mode) === "directory") {
+        mkdirSync(destination)
+        await walk(source, destination, rel + "/")
+      } else {
+        totals.add(await downloadData(sftp, source, destination, deadline, {
+          ...options, onProgress: folderProgress(options, rel),
+        }, stats))
+      }
     }
   }
-  walk(localPath, "")
+  await walk(remote, stage, "")
+  return totals.result()
+}
 
-  // 嵌套文件的远端父目录必须逐一递归 mkdir，否则真实 SFTP put 会 ENOENT
-  const parents = new Set(entries.map((e) => pathPosix.dirname(`${root}/${e.rel}`)))
-  const sftp2 = await openSftp(client, options?.timeout)
+async function inspectArchive(archive: string, stage: string, deadline: TransferDeadline): Promise<void> {
+  // Tar's own traversal/link protections remain active. Validation also rejects absolute
+  // member names before extraction and prevents Windows path separators being reinterpreted.
+  const list = await runTar(["-tzf", archive], deadline)
+  commandOK(list, "Failed to inspect archive members")
+  assertTarMembersWithin(list.stdout.split("\n"), stage.replace(/\\/g, "/"))
+}
+
+async function compressLocal(local: string, archive: string, options: FolderTransferOptions | undefined, deadline: TransferDeadline) {
+  let args = [...(options?.followSymlinks ? ["-h"] : []), "-C", local, "."]
+  if (options?.skipSymlinks) {
+    const names = ["."]
+    const walk = (parent: string) => {
+      deadline.remaining("Local tar traversal")
+      for (const entry of readdirSync(join(local, parent), { withFileTypes: true })) {
+        if (entry.isSymbolicLink()) continue
+        const child = parent + "/" + entry.name
+        names.push(child)
+        if (entry.isDirectory()) walk(child)
+      }
+    }
+    walk(".")
+    const list = join(dirname(archive), "members")
+    writeFileSync(list, names.join("\0") + "\0")
+    args = ["-C", local, "--null", "--no-recursion", "-T", list]
+  }
+  const level = validateCompressionLevel(options?.compressionLevel)
+  const preferred = await runTar(["-I", `gzip -${level}`, "-cf", archive, ...args], deadline)
+  if (preferred.code !== 0) commandOK(await runTar(["-czf", archive, ...args], deadline), "Failed to compress")
+}
+
+async function uploadFolderTar(
+  client: Client, sftp: SFTPWrapper, local: string, stage: string, deadline: TransferDeadline, options?: FolderTransferOptions,
+): Promise<TransferBytes> {
+  const work = mkdtempSync(join(tmpdir(), "ssh-upload-"))
+  const archive = join(work, "archive.tar.gz")
+  const remoteArchive = stagingPath(stage)
+  let remoteWorkStarted = false
   try {
-    for (const parent of parents) await sftpMkdirP(sftp2, parent)
+    await compressLocal(local, archive, options, deadline)
+    await inspectArchive(archive, stage, deadline)
+    const bytes = await uploadData(sftp, archive, remoteArchive, deadline, {
+      onProgress: folderProgress(options, `${basename(local)}/ (uploading archive)`),
+    }, () => { remoteWorkStarted = true })
+    remoteWorkStarted = true
+    const extract = await execTarCommand(client,
+      `tar -xzf ${shellQuote(remoteArchive)} -C ${shellQuote(stage)}`, deadline, "Remote extraction")
+    commandOK(extract, `Failed to extract ${remoteArchive}`)
+    return bytes
   } finally {
-    try { sftp2.end() } catch { /* best-effort */ }
-  }
-
-  const total = entries.reduce((sum, e) => sum + e.size, 0)
-  for (const e of entries) {
-    const remoteTarget = `${root}/${e.rel}`
-    const res = await uploadFile(client, e.abs, remoteTarget, {
-      onProgress: options?.onProgress ? (p) => options.onProgress!({ ...p, filename: e.rel }) : undefined,
-      timeout: options?.timeout,
-      overwrite: options?.overwrite,
-      fileSizeThreshold: options?.fileSizeThreshold,
-      skipSymlinks: options?.skipSymlinks,
-      lineEnding: options?.lineEnding,
-      encoding: options?.encoding,
-      sourceEncoding: options?.sourceEncoding,
-      sessionKey: options?.sessionKey,
-    })
-    if (res.error) throw new Error(`Failed to upload ${e.rel}: ${res.error}`)
-  }
-  return {
-    success: true,
-    path: root,
-    finalPath: root,
-    requestedPath: remotePath,
-    sourcePath: localPath,
-    action: "uploaded",
-    targetType: "directory",
-    size: total,
-    duration: Date.now() - startTime,
+    removeLocal(work)
+    if (remoteWorkStarted) await bestEffort(() => unlinkRemote(sftp, remoteArchive, deadline))
   }
 }
 
-/**
- * SFTP 递归下载（非 posix 方言分支）：远端目录 → 本地目录，逐文件复用 downloadFile。
- */
-async function downloadFolderSftp(
-  client: Client,
-  remotePath: string,
-  localPath: string,
-  options?: FolderTransferOptions,
-): Promise<TransferResult> {
-  const startTime = Date.now()
-  const root = normalizeRemoteSftpPath(remotePath)
-  const folderName = pathPosix.basename(root)
-  const requestedExtractPath = join(localPath, folderName)
-  const targetDecision = checkLocalDirectoryOverwrite(requestedExtractPath, options)
-  if (!targetDecision.proceed) {
-    return {
-      success: true, path: localPath, finalPath: targetDecision.targetPath, requestedPath: localPath,
-      sourcePath: remotePath, action: "skipped", targetType: "directory",
-      overwriteStrategy: targetDecision.strategy, skipped: true, size: 0,
-      duration: Date.now() - startTime,
-    }
-  }
-  const finalExtractPath = targetDecision.targetPath
-
-  const sftp = await openSftp(client, options?.timeout)
-  let entries: string[]
+async function downloadFolderTar(
+  client: Client, sftp: SFTPWrapper, remote: string, stage: string, deadline: TransferDeadline, options?: FolderTransferOptions,
+): Promise<TransferBytes> {
+  const work = mkdtempSync(join(tmpdir(), "ssh-down-"))
+  const remoteWork = `/tmp/.ssh-tool-${randomUUID()}`
+  const remoteArchive = remoteWork + "/archive.tar.gz"
+  const archive = join(work, "archive.tar.gz")
+  let owned = false
   try {
-    entries = await sftpReadDirRecursive(sftp, root)
-  } finally {
-    try { sftp.end() } catch { /* best-effort */ }
-  }
-
-  for (const rel of entries) {
-    const remoteSrc = `${root}/${rel}`
-    const localTarget = join(finalExtractPath, ...rel.split("/"))
-    mkdirSync(dirname(localTarget), { recursive: true })
-    const res = await downloadFile(client, remoteSrc, localTarget, {
-      onProgress: options?.onProgress ? (p) => options.onProgress!({ ...p, filename: rel }) : undefined,
-      timeout: options?.timeout,
-      overwrite: options?.overwrite,
-      fileSizeThreshold: options?.fileSizeThreshold,
-      skipSymlinks: options?.skipSymlinks,
-      lineEnding: options?.lineEnding,
-      encoding: options?.encoding,
-      sourceEncoding: options?.sourceEncoding,
-      sessionKey: options?.sessionKey,
+    await stageDirectory(sftp, remoteWork, deadline)
+    owned = true
+    const level = validateCompressionLevel(options?.compressionLevel)
+    const flags = options?.followSymlinks && !options.skipSymlinks ? "-h " : ""
+    const root = shellQuote(remote.startsWith("-") ? "./" + remote : remote)
+    let sourceArgs = `${flags}-C ${root} .`
+    if (options?.skipSymlinks) {
+      const list = shellQuote(remoteWork + "/members")
+      const discover = await execTarCommand(client,
+        `cd ${root} && find . ! -type l -print0 > ${list}`, deadline, "Remote tar traversal")
+      commandOK(discover, "Failed to list members for remote archive")
+      sourceArgs = `-C ${root} --null --no-recursion -T ${list}`
+    }
+    const compressed = await execTarCommand(client,
+      `tar -I ${shellQuote(`gzip -${level}`)} -cf ${shellQuote(remoteArchive)} ${sourceArgs}`, deadline, "Remote compression")
+    if (compressed.code !== 0) commandOK(await execTarCommand(client,
+      `tar -czf ${shellQuote(remoteArchive)} ${sourceArgs}`, deadline, "Remote compression"), "Failed to compress remote folder")
+    const bytes = await downloadData(sftp, remoteArchive, archive, deadline, {
+      onProgress: folderProgress(options, `${pathPosix.basename(remote)}/ (downloading archive)`),
     })
-    if (res.error) throw new Error(`Failed to download ${rel}: ${res.error}`)
+    if (bytes.size === 0) throw new Error(`Remote archive is empty: ${remoteArchive}`)
+    await inspectArchive(archive, stage, deadline)
+    commandOK(await runTar(["-xzf", archive, "-C", stage], deadline), "Failed to extract archive")
+    return bytes
+  } finally {
+    removeLocal(work)
+    if (owned) await bestEffort(() => removeRemoteTree(sftp, remoteWork, deadline))
   }
+}
+
+function folderFailure(
+  source: string, requested: string, target: Target | undefined, path: string,
+  start: number, error: unknown, options?: FolderTransferOptions,
+): TransferResult {
   return {
-    success: true,
-    path: finalExtractPath,
-    finalPath: finalExtractPath,
-    requestedPath: requestedExtractPath,
-    sourcePath: remotePath,
-    action: "downloaded",
-    targetType: "directory",
-    size: 0,
-    duration: Date.now() - startTime,
+    success: false, path, finalPath: target?.path ?? path, requestedPath: requested, sourcePath: source,
+    action: "failed", targetType: "directory", overwriteStrategy: target?.strategy ?? options?.overwrite,
+    duration: Date.now() - start, size: 0, error: (error as Error).message,
+    renamed: target?.renamed,
+    ...(error instanceof TransferOutcomeUnknownError ? { outcome: "unknown", backupPath: target?.backupPath } : {}),
   }
 }
 
-/**
- * Upload a single file to remote server via SFTP streaming.
- * Uses streaming for large files - never loads entire file into memory.
- * Small files (< threshold) are read directly for better performance.
- */
-export async function uploadFile(
-  client: Client,
-  localPath: string,
-  remotePath: string,
-  options?: FileTransferOptions,
-): Promise<TransferResult> {
-  options = { ...options, timeout: options?.timeout ?? DEFAULT_FILE_TRANSFER_TIMEOUT_MS }
-  const startTime = Date.now()
-  const fileSizeThreshold = options?.fileSizeThreshold ?? 10 * 1024 * 1024
-
-  const linkStat = lstatSync(localPath)
-
-  if (options?.skipSymlinks && linkStat.isSymbolicLink()) {
-    log("transfer", `Skipping symbolic link: ${localPath}`)
-    return {
-      success: true,
-      path: remotePath,
-      finalPath: remotePath,
-      requestedPath: remotePath,
-      sourcePath: localPath,
-      action: "skipped",
-      targetType: "file",
-      overwriteStrategy: options?.overwrite,
-      skipped: true,
-      size: 0,
-      duration: 0,
-    }
-  }
-
-  const statInfo = statSync(localPath)
-  const totalSize = statInfo.size
-  const targetRemotePath = await resolveRemoteFileTarget(client, localPath, remotePath, options?.sessionKey)
-
-  const checkResult = await checkOverwrite(client, targetRemotePath, options)
-  if (!checkResult.proceed) {
-    return {
-      success: true,
-      path: targetRemotePath,
-      finalPath: targetRemotePath,
-      requestedPath: remotePath,
-      sourcePath: localPath,
-      action: "skipped",
-      targetType: "file",
-      overwriteStrategy: checkResult.strategy,
-      skipped: true,
-      size: 0,
-      duration: Date.now() - startTime,
-    }
-  }
-  const finalRemotePath = checkResult.targetPath
-  const stagingRemotePath = `${finalRemotePath}.ssh-tool-tmp-${randomUUID().slice(0, 8)}`
-
-  const shouldUseStreaming = totalSize > fileSizeThreshold
-
-  if (!shouldUseStreaming) {
-    return uploadFileDirect(client, localPath, finalRemotePath, options, statInfo, {
-      ...checkResult,
-      requestedPath: remotePath,
-    }, stagingRemotePath)
-  }
-
-  // Use streaming with pipeline for better error handling
-  return new Promise((resolve, reject) => {
-    const timeoutMs = options?.timeout
-    let sftpRef: SFTPWrapper | null = null
-    let sftpEnded = false
-    let settled = false
-    const endSftp = (): void => {
-      if (sftpEnded || !sftpRef) return
-      sftpEnded = true
-      try { sftpRef.end() } catch { /* best-effort */ }
-    }
-    const finishOnce = (fn: () => void): void => {
-      if (settled) return
-      settled = true
-      if (timer) clearTimeout(timer)
-      fn()
-    }
-    const timer = timeoutMs ? setTimeout(() => {
-      finishOnce(() => {
-        endSftp()
-        reject(new Error(`${sftpRef ? "Upload" : "SFTP open"} timed out after ${timeoutMs}ms: ${localPath}`))
-      })
-    }, timeoutMs) : null
-
-    try {
-      client.sftp(async (err, sftp) => {
-      if (err) {
-        finishOnce(() => reject(new Error(`Failed to open SFTP: ${err.message}`)))
-        return
-      }
-      sftpRef = sftp
-      if (settled) {
-        try { sftp.end() } catch {}
-        return
-      }
-      const writeRemotePath = typeof (sftp as any).rename === "function" ? stagingRemotePath : finalRemotePath
-
-      try {
-        const readStream = createReadStream(localPath)
-        const chain = buildTransformChain(options)
-
-        const writeStream = sftp.createWriteStream(writeRemotePath, {
-          mode: options?.mode ?? statInfo.mode,
-        })
-
-        let transferred = 0
-
-        // Track progress
-        readStream.on("data", (chunk: string | Buffer) => {
-          transferred += typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.length
-          if (options?.onProgress && totalSize > 0) {
-            options.onProgress({
-              filename: basename(localPath),
-              transferred,
-              total: totalSize,
-              percent: Math.round((transferred / totalSize) * 100),
-            })
-          }
-        })
-
-        if (chain.length > 0) {
-          // promisify(pipeline) 的 TS overload 对 spread 不友好，cast 成 any 调用
-          await (pipelineAsync as any)(readStream, ...chain, writeStream)
-        } else {
-          await pipelineAsync(readStream, writeStream)
-        }
-
-        if (writeRemotePath !== finalRemotePath) {
-          await sftpRename(sftp, writeRemotePath, finalRemotePath)
-        }
-
-        const duration = Date.now() - startTime
-        log("transfer", `Upload (streaming) complete: ${localPath} -> ${finalRemotePath} (${totalSize} bytes, ${duration}ms)`)
-        const sourceChecksum = await sha256File(localPath)
-        finishOnce(() => resolve({
-          success: true,
-          path: finalRemotePath,
-          finalPath: finalRemotePath,
-          requestedPath: remotePath,
-          sourcePath: localPath,
-          action: "uploaded",
-          targetType: "file",
-          overwriteStrategy: checkResult.strategy,
-          overwritten: checkResult.existed && !checkResult.renamed && !checkResult.backupPath,
-          renamed: checkResult.renamed,
-          backupPath: checkResult.backupPath,
-          sourceBytes: totalSize,
-          bytesTransferred: transferred,
-          checksum: { algorithm: "sha256", source: sourceChecksum },
-          verification: { sizeMatched: transferred === totalSize },
-          size: totalSize,
-          duration,
-        }))
-      } catch (pipelineErr: any) {
-        if (writeRemotePath !== finalRemotePath) await sftpUnlink(sftp, writeRemotePath)
-        finishOnce(() => reject(new Error(`Upload failed for ${localPath}: ${pipelineErr.message}`)))
-      } finally {
-        // Always release the SFTP channel, even on success/error paths.
-        // Wrapping in try/catch ensures a faulty end() can't mask the real failure.
-        endSftp()
-      }
-      })
-    } catch (error) {
-      finishOnce(() => reject(error instanceof Error ? error : new Error(String(error))))
-    }
-  })
-}
-
-/**
- * Direct file upload for small files (< threshold)
- * Reads entire file into memory for better performance on small files
- */
-async function uploadFileDirect(
-  client: Client,
-  localPath: string,
-  remotePath: string,
-  options: FileTransferOptions | undefined,
-  statInfo: { size: number; mode: number },
-  transferMeta?: OverwriteDecision & { requestedPath?: string },
-  stagingRemotePath?: string,
-): Promise<TransferResult> {
-  const startTime = Date.now()
-  const totalSize = Number(statInfo.size)
-
-  let data: Buffer<ArrayBufferLike> = readFileSync(localPath)
-
-  if (options?.lineEnding || options?.encoding) {
-    let lineEnding = options.lineEnding ?? "auto"
-    const encoding = options.encoding ?? "auto"
-    const sourceEncoding = options.sourceEncoding ?? "auto"
-
-    if (lineEnding === "auto") {
-      // 按远端方言推断换行符：Windows 系远端（PowerShell/cmd）文件为 CRLF
-      lineEnding = getDialect(options.sessionKey).kind !== "posix" ? "crlf" : "lf"
-    }
-
-    const srcEnc = sourceEncoding === "auto" ? "utf-8" : sourceEncoding
-    const dstEnc = encoding === "auto" ? srcEnc : encoding
-
-    // 先 decode 成 string 做换行符转换（绝对安全），再 encode 成目标编码
-    if (lineEnding !== "binary") {
-      const text = iconv.decode(data, srcEnc as any)
-      const converted = convertLineEndingsString(text, detectLineEnding(text), lineEnding)
-      data = iconv.encode(converted, dstEnc as any)
-    } else if (srcEnc !== dstEnc) {
-      data = convertEncoding(data, srcEnc, dstEnc)
-    }
-  }
-
-  return new Promise((resolve, reject) => {
-    const timeoutMs = options?.timeout
-    let sftpRef: SFTPWrapper | null = null
-    let sftpEnded = false
-    let settled = false
-    const endSftp = (): void => {
-      if (sftpEnded || !sftpRef) return
-      sftpEnded = true
-      try { sftpRef.end() } catch { /* best-effort */ }
-    }
-    const finishOnce = (fn: () => void) => {
-      if (settled) return
-      settled = true
-      if (timer) clearTimeout(timer)
-      endSftp()
-      fn()
-    }
-    const timer = timeoutMs ? setTimeout(() => {
-      finishOnce(() => reject(new Error(`${sftpRef ? "Upload" : "SFTP open"} timed out after ${timeoutMs}ms: ${localPath}`)))
-    }, timeoutMs) : null
-
-    try {
-      client.sftp(async (err, sftp) => {
-      if (err) {
-        finishOnce(() => reject(new Error(`Failed to open SFTP: ${err.message}`)))
-        return
-      }
-      sftpRef = sftp
-      if (settled) {
-        endSftp()
-        return
-      }
-      const writeRemotePath = stagingRemotePath && typeof (sftp as any).rename === "function" ? stagingRemotePath : remotePath
-
-      try {
-        const writeStream = sftp.createWriteStream(writeRemotePath, {
-          mode: options?.mode ?? statInfo.mode,
-        })
-
-        writeStream.on("error", (streamErr: Error) => {
-          finishOnce(() => reject(new Error(`Upload failed for ${localPath}: ${streamErr.message}`)))
-        })
-
-        writeStream.on("close", async () => {
-          const duration = Date.now() - startTime
-          if (options?.onProgress && totalSize > 0) {
-            options.onProgress({
-              filename: basename(localPath),
-              transferred: totalSize,
-              total: totalSize,
-              percent: 100,
-            })
-          }
-          try {
-            if (writeRemotePath !== remotePath) await sftpRename(sftp, writeRemotePath, remotePath)
-          } catch (error) {
-            await sftpUnlink(sftp, writeRemotePath)
-            finishOnce(() => reject(new Error(`Upload commit failed for ${localPath}: ${(error as Error).message}`)))
-            return
-          }
-          log("transfer", `Upload (direct) complete: ${localPath} -> ${remotePath} (${totalSize} bytes, ${duration}ms)`)
-          finishOnce(() => resolve({
-            success: true,
-            path: remotePath,
-            finalPath: remotePath,
-            requestedPath: transferMeta?.requestedPath ?? remotePath,
-            sourcePath: localPath,
-            action: "uploaded",
-            targetType: "file",
-            overwriteStrategy: transferMeta?.strategy,
-            overwritten: transferMeta ? transferMeta.existed && !transferMeta.renamed && !transferMeta.backupPath : undefined,
-            renamed: transferMeta?.renamed,
-            backupPath: transferMeta?.backupPath,
-            sourceBytes: totalSize,
-            bytesTransferred: data.length,
-            checksum: { algorithm: "sha256", source: sha256Buffer(data as unknown as Buffer) },
-            verification: { sizeMatched: !options?.lineEnding && !options?.encoding ? data.length === totalSize : data.length > 0 },
-            size: totalSize,
-            duration,
-          }))
-        })
-
-        writeStream.end(data)
-      } catch (streamErr: any) {
-        if (writeRemotePath !== remotePath) await sftpUnlink(sftp, writeRemotePath)
-        finishOnce(() => reject(new Error(`Upload failed for ${localPath}: ${streamErr.message}`)))
-      }
-      })
-    } catch (error) {
-      finishOnce(() => reject(error instanceof Error ? error : new Error(String(error))))
-    }
-  })
-}
-
-/**
- * Download a single file from remote server via SFTP streaming.
- * Small files (< threshold) are downloaded directly for better performance.
- */
-export async function downloadFile(
-  client: Client,
-  remotePath: string,
-  localPath: string,
-  options?: FileTransferOptions,
-): Promise<TransferResult> {
-  options = { ...options, timeout: options?.timeout ?? DEFAULT_FILE_TRANSFER_TIMEOUT_MS }
-  const startTime = Date.now()
-  const fileSizeThreshold = options?.fileSizeThreshold ?? 10 * 1024 * 1024
-  const requestedLocalPath = resolveLocalFileTarget(remotePath, localPath)
-  const localDecision = checkLocalOverwrite(requestedLocalPath, options)
-  const targetLocalPath = localDecision.targetPath
-  const stagingLocalPath = `${targetLocalPath}.ssh-tool-tmp-${randomUUID().slice(0, 8)}`
-
-  const dir = dirname(targetLocalPath)
-  if (!existsSync(dir)) {
-    mkdirSync(dir, { recursive: true })
-  }
-
-  if (!localDecision.proceed) {
-    return {
-      success: true,
-      path: targetLocalPath,
-      finalPath: targetLocalPath,
-      requestedPath: localPath,
-      sourcePath: remotePath,
-      action: "skipped",
-      targetType: "file",
-      overwriteStrategy: localDecision.strategy,
-      skipped: true,
-      size: 0,
-      duration: Date.now() - startTime,
-    }
-  }
-
-  return new Promise((resolve, reject) => {
-    const timeoutMs = options?.timeout
-    let sftpRef: SFTPWrapper | null = null
-    let sftpEnded = false
-    let settled = false
-    const endSftp = (): void => {
-      if (sftpEnded || !sftpRef) return
-      sftpEnded = true
-      try { sftpRef.end() } catch { /* best-effort */ }
-    }
-    const finishOnce = (fn: () => void): void => {
-      if (settled) return
-      settled = true
-      if (timer) clearTimeout(timer)
-      endSftp()
-      fn()
-    }
-    const timer = timeoutMs ? setTimeout(() => {
-      finishOnce(() => {
-        try { unlinkSync(stagingLocalPath) } catch {}
-        reject(new Error(`${sftpRef ? "Download" : "SFTP open"} timed out after ${timeoutMs}ms: ${remotePath}`))
-      })
-    }, timeoutMs) : null
-
-    try {
-      client.sftp(async (err, sftp) => {
-      if (err) {
-        finishOnce(() => reject(new Error(`Failed to open SFTP: ${err.message}`)))
-        return
-      }
-      sftpRef = sftp
-      if (settled) {
-        endSftp()
-        return
-      }
-
-      // Overall transfer deadline — mirrors uploadFile. Without it a stuck
-      // SFTP channel (server stopped responding) would hold the promise and
-      // the SSH channel forever despite the documented timeout contract.
-      try {
-        const stats = await new Promise<{ size: number; mode?: number }>((resolve, reject) => {
-          sftp.stat(remotePath, (statErr, stats) => {
-            if (statErr) {
-              reject(new Error(`Failed to stat remote file ${remotePath}: ${statErr.message}`))
-            } else {
-              resolve(stats as any)
-            }
-          })
-        })
-
-        const totalSize = Number(stats.size)
-        const remoteMode = stats.mode ? ((stats.mode as number) & 0o777) : 0o644
-
-        if (options?.skipSymlinks) {
-          const isSymlink = await remoteIsSymlink(client, remotePath, options?.sessionKey)
-          if (isSymlink) {
-            log("transfer", `Skipping symbolic link: ${remotePath}`)
-              return finishOnce(() => resolve({
-                success: true,
-                path: targetLocalPath,
-                finalPath: targetLocalPath,
-                requestedPath: localPath,
-                sourcePath: remotePath,
-                action: "skipped",
-                targetType: "file",
-                overwriteStrategy: options?.overwrite,
-                skipped: true,
-                size: 0,
-                duration: Date.now() - startTime,
-              }))
-          }
-        }
-
-        const shouldUseStreaming = totalSize > fileSizeThreshold
-
-        if (!shouldUseStreaming) {
-          // Direct download for small files
-          const chunks: Buffer[] = []
-          const readStream = sftp.createReadStream(remotePath)
-
-          await new Promise<void>((resolve, reject) => {
-            readStream.on("data", (chunk: Buffer) => chunks.push(chunk))
-            readStream.on("close", resolve)
-            readStream.on("error", reject)
-          })
-
-          let data: Buffer<ArrayBufferLike> = Buffer.concat(chunks)
-
-          if (options?.lineEnding || options?.encoding) {
-            let lineEnding = options.lineEnding ?? "auto"
-            const encoding = options.encoding ?? "auto"
-            const sourceEncoding = options.sourceEncoding ?? "auto"
-
-            if (lineEnding === "auto") {
-              // 按远端方言推断换行符：Windows 系远端（PowerShell/cmd）文件为 CRLF
-              lineEnding = getDialect(options.sessionKey).kind !== "posix" ? "crlf" : "lf"
-            }
-
-            const srcEnc = sourceEncoding === "auto" ? "utf-8" : sourceEncoding
-            const dstEnc = encoding === "auto" ? srcEnc : encoding
-
-            // 先 decode 成 string 做换行符转换（绝对安全），再 encode 成目标编码
-            if (lineEnding !== "binary") {
-              const text = iconv.decode(data, srcEnc as any)
-              const converted = convertLineEndingsString(text, detectLineEnding(text), lineEnding)
-              data = iconv.encode(converted, dstEnc as any)
-            } else if (srcEnc !== dstEnc) {
-              data = convertEncoding(data, srcEnc, dstEnc)
-            }
-          }
-
-          writeFileSync(stagingLocalPath, data as unknown as Buffer, { mode: options?.mode ?? remoteMode })
-          renameSync(stagingLocalPath, targetLocalPath)
-
-          const duration = Date.now() - startTime
-          log("transfer", `Download (direct) complete: ${remotePath} -> ${targetLocalPath} (${totalSize} bytes, ${duration}ms)`)
-          return finishOnce(() => resolve({
-            success: true,
-            path: targetLocalPath,
-            finalPath: targetLocalPath,
-            requestedPath: localPath,
-            sourcePath: remotePath,
-            action: "downloaded",
-            targetType: "file",
-            size: totalSize,
-            overwriteStrategy: localDecision.strategy,
-            overwritten: localDecision.existed && !localDecision.renamed && !localDecision.backupPath,
-            renamed: localDecision.renamed,
-            backupPath: localDecision.backupPath,
-            sourceBytes: totalSize,
-            bytesTransferred: data.length,
-            checksum: { algorithm: "sha256", destination: sha256Buffer(data as unknown as Buffer) },
-            verification: { sizeMatched: !options?.lineEnding && !options?.encoding ? data.length === totalSize : data.length > 0 },
-            duration,
-          }))
-        }
-
-        // Streaming download with pipeline for large files
-        const readStream = sftp.createReadStream(remotePath)
-        const chain = buildTransformChain(options)
-
-        const writeStream = createWriteStream(stagingLocalPath, {
-          mode: options?.mode ?? remoteMode,
-        })
-
-        let transferred = 0
-
-        // Track progress
-        readStream.on("data", (chunk: string | Buffer) => {
-          transferred += typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.length
-          if (options?.onProgress && totalSize > 0) {
-            options.onProgress({
-              filename: basename(remotePath),
-              transferred,
-              total: totalSize,
-              percent: Math.round((transferred / totalSize) * 100),
-            })
-          }
-        })
-
-        if (chain.length > 0) {
-          // promisify(pipeline) 的 TS overload 对 spread 不友好，cast 成 any 调用
-          await (pipelineAsync as any)(readStream, ...chain, writeStream)
-        } else {
-          await pipelineAsync(readStream, writeStream)
-        }
-
-        renameSync(stagingLocalPath, targetLocalPath)
-
-        const duration = Date.now() - startTime
-        log("transfer", `Download (streaming) complete: ${remotePath} -> ${targetLocalPath} (${totalSize} bytes, ${duration}ms)`)
-        const destinationChecksum = await sha256File(targetLocalPath)
-        finishOnce(() => resolve({
-          success: true,
-          path: targetLocalPath,
-          finalPath: targetLocalPath,
-          requestedPath: localPath,
-          sourcePath: remotePath,
-          action: "downloaded",
-          targetType: "file",
-          overwriteStrategy: localDecision.strategy,
-          overwritten: localDecision.existed && !localDecision.renamed && !localDecision.backupPath,
-          renamed: localDecision.renamed,
-          backupPath: localDecision.backupPath,
-          sourceBytes: totalSize,
-          bytesTransferred: transferred,
-          checksum: { algorithm: "sha256", destination: destinationChecksum },
-          verification: { sizeMatched: transferred === totalSize },
-          size: totalSize,
-          duration,
-        }))
-      } catch (error: any) {
-        try { unlinkSync(stagingLocalPath) } catch {}
-        finishOnce(() => reject(new Error(`Download failed: ${error.message}`)))
-      } finally {
-        // Always release the SFTP channel, even on success/error paths.
-        // Wrapping in try/catch ensures a faulty end() can't mask the real failure.
-        endSftp()
-        try { unlinkSync(stagingLocalPath) } catch {}
-      }
-      })
-    } catch (error) {
-      finishOnce(() => reject(error instanceof Error ? error : new Error(String(error))))
-    }
-  })
-}
-
-/**
- * Upload a folder to remote server.
- * Strategy: compress local folder → upload tar.gz → decompress on remote.
- */
 export async function uploadFolder(
-  client: Client,
-  localPath: string,
-  remotePath: string,
-  options?: FolderTransferOptions,
+  client: Client, local: string, remote: string, options?: FolderTransferOptions,
 ): Promise<TransferResult> {
-  const startTime = Date.now()
-  const timeout = options?.timeout ?? DEFAULT_FOLDER_TRANSFER_TIMEOUT_MS
-  options = { ...options, timeout }
-  const compressionLevel = validateCompressionLevel(options?.compressionLevel)
-
-  if (!existsSync(localPath)) {
-    throw new Error(`Local path does not exist: ${localPath}`)
-  }
-
-  // 非 posix 方言：走 SFTP 递归（远端无可靠 tar 链）
-  if (getDialect(options?.sessionKey).kind !== "posix") {
-    return uploadFolderSftp(client, localPath, remotePath, options)
-  }
-
-  const folderName = basename(localPath)
-  const tmpFile = join(tmpdir(), `ssh-upload-${randomUUID().slice(0, 8)}.tar.gz`)
-  const remoteTmp = `${remoteTempDir(options?.sessionKey)}/ssh-upload-${randomUUID().slice(0, 8)}.tar.gz`
-  const scope = createTransferScope()
-  scope.localTempFiles.push(tmpFile)
-  scope.remoteTempPaths.push(remoteTmp)
-  let uploadResult: TransferResult | null = null
-  let targetDecision: OverwriteDecision | undefined
-
+  const start = Date.now()
+  const deadline = new TransferDeadline(options?.timeout ?? DEFAULT_FOLDER_TRANSFER_TIMEOUT_MS)
+  validateCompressionLevel(options?.compressionLevel)
+  let target: Target | undefined
   try {
-    targetDecision = await checkOverwrite(client, remotePath, options)
-    if (!targetDecision.proceed) {
-      return {
-        success: true, path: remotePath, finalPath: remotePath, requestedPath: remotePath,
-        sourcePath: localPath, action: "skipped", targetType: "directory",
-        overwriteStrategy: targetDecision.strategy, skipped: true, size: 0,
-        duration: Date.now() - startTime,
+    const path = folderTarget(remotePath(remote, options?.sessionKey))
+    if (!statSync(local).isDirectory()) throw new Error(`Local path is not a directory: ${local}`)
+    return await withSftp(client, deadline, async (sftp) => {
+      const posix = getDialect(options?.sessionKey).kind === "posix"
+      const inspect = (candidate: string) => remoteState(sftp, candidate, deadline)
+      target = await checkOverwrite(path, options?.overwrite ?? "overwrite", "directory", inspect)
+      if (target.skip) return result(local, remote, target, target.path, "directory", start, "uploaded")
+      if (typeof sftp.rename !== "function") throw new Error("SFTP server does not support safe rename")
+      const stage = stagingPath(target.path)
+      const cleanup = (candidate: string) => removeRemoteTree(sftp, candidate, deadline, !posix)
+      await makeRemoteParents(sftp, pathPosix.dirname(stage), deadline)
+      await stageDirectory(sftp, stage, deadline)
+      let retainStage = false
+      try {
+        const bytes = posix
+          ? await uploadFolderTar(client, sftp, local, stage, deadline, options)
+          : await uploadFolderTree(sftp, local, stage, deadline, options)
+        if (target.prior && !target.backupPath) await mergeRemoteTree(sftp, target.path, stage, deadline, !posix)
+        await publishRemoteTarget(sftp, stage, target, deadline, cleanup)
+        retainStage = true
+        return result(local, remote, target, target.path, "directory", start, "uploaded", bytes)
+      } catch (error) {
+        retainStage = error instanceof TransferOutcomeUnknownError
+        throw error
+      } finally {
+        if (!retainStage) await bestEffort(() => cleanup(stage))
       }
-    }
-    const finalRemotePath = targetDecision.targetPath
-
-    const mkdirResult = await remoteExec(client, `mkdir -p ${shellQuote(finalRemotePath)}`, { timeout: 10000, splitSemicolons: false, sessionKey: options?.sessionKey, force: true })
-    if (mkdirResult.code !== 0) {
-      throw new Error(`Failed to create remote directory ${finalRemotePath}: ${mkdirResult.stderr.trim() || `exit code ${mkdirResult.code}`}`)
-    }
-
-    let tarOptions: string[] = []
-    if (options?.skipSymlinks) tarOptions = ["--no-recursion", "--ignore-failed-read"]
-    else if (options?.followSymlinks) tarOptions = ["--dereference"]
-
-    const compress = await runTar(
-      ["-I", `gzip -${compressionLevel}`, "-cf", tmpFile, ...tarOptions, "-C", localPath, "."],
-      { timeout, scope },
-    )
-    if (compress.code !== 0) {
-      // BSD/bsdtar（macOS 等）不支持 -I 压缩程序参数：降级 -czf（默认压缩级别）
-      log("transfer", `tar -I gzip failed locally, retrying with -czf: ${compress.stderr.trim()}`)
-      const plainCompress = await runTar(
-        ["-czf", tmpFile, ...tarOptions, "-C", localPath, "."],
-        { timeout, scope },
-      )
-      if (plainCompress.code !== 0) {
-        throw new Error(`Failed to compress ${localPath}: ${plainCompress.stderr.trim()}`)
-      }
-    }
-
-    const localStat = statSync(tmpFile)
-    const archiveChecksum = await sha256File(tmpFile)
-    log("transfer", `Compressed ${localPath} -> ${tmpFile} (${localStat.size} bytes)`)
-
-    // Validate archive members before shipping to the remote host, so a
-    // tar/OS quirk cannot produce a path that escapes on the remote.
-    const list = await runTarList(["-tzf", tmpFile], { timeout: 30000, scope })
-    if (list.code !== 0) {
-      throw new Error(`Failed to inspect archive members: ${list.stderr.trim()}`)
-    }
-    assertTarMembersWithin(list.members, finalRemotePath)
-
-    uploadResult = await uploadFile(client, tmpFile, remoteTmp, {
-      onProgress: options?.onProgress
-        ? (p) => options.onProgress!({ ...p, filename: `${folderName}/ (uploading archive)` })
-        : undefined,
-      timeout,
-      sessionKey: options?.sessionKey,
     })
-
-    // GNU tar --overwrite 不可用时（BSD/busybox）降级：清空目标子项后 -xzpf 解压
-    let extractCmd = `tar -xzf ${shellQuote(remoteTmp)} -C ${shellQuote(finalRemotePath)} ${options?.overwrite ? "--overwrite" : ""}`
-    let extractResult = await remoteExec(client, extractCmd, { timeout, splitSemicolons: false, sessionKey: options?.sessionKey, force: true })
-    if (extractResult.code !== 0 && options?.overwrite && finalRemotePath && finalRemotePath !== "/") {
-      await remoteExec(client, `rm -rf ${shellQuote(pathPosix.join(finalRemotePath, "*"))}`, { timeout: 10000, splitSemicolons: false, sessionKey: options?.sessionKey, force: true })
-      extractCmd = `tar -xzpf ${shellQuote(remoteTmp)} -C ${shellQuote(finalRemotePath)}`
-      extractResult = await remoteExec(client, extractCmd, { timeout, splitSemicolons: false, sessionKey: options?.sessionKey, force: true })
-    }
-    if (extractResult.code !== 0) {
-      throw new Error(`Failed to extract ${remoteTmp}: ${extractResult.stderr.trim() || `exit code ${extractResult.code}`}`)
-    }
-
-    const duration = Date.now() - startTime
-    log("transfer", `Folder upload complete: ${localPath} -> ${finalRemotePath} (${duration}ms)`)
-    return {
-      success: true, path: finalRemotePath, finalPath: finalRemotePath, requestedPath: remotePath,
-      sourcePath: localPath, action: "uploaded", targetType: "directory",
-      overwriteStrategy: targetDecision.strategy,
-      overwritten: targetDecision.existed && !targetDecision.renamed && !targetDecision.backupPath,
-      renamed: targetDecision.renamed, backupPath: targetDecision.backupPath,
-      sourceBytes: localStat.size, bytesTransferred: uploadResult.bytesTransferred ?? uploadResult.size,
-      checksum: { algorithm: "sha256", source: archiveChecksum },
-      verification: { sizeMatched: (uploadResult.bytesTransferred ?? uploadResult.size) === localStat.size },
-      size: uploadResult.size, duration,
-    }
-  } catch (err: any) {
-    log("transfer", `Folder upload failed: ${err.message}`)
-    return {
-      success: false, path: targetDecision?.targetPath ?? remotePath,
-      finalPath: targetDecision?.targetPath ?? remotePath, requestedPath: remotePath,
-      sourcePath: localPath, action: "failed", targetType: "directory",
-      overwriteStrategy: targetDecision?.strategy ?? options?.overwrite,
-      size: uploadResult?.size ?? 0, duration: Date.now() - startTime, error: err.message,
-    }
-  } finally {
-    await cleanupTransferScope(scope, client)
+  } catch (error) {
+    return folderFailure(local, remote, target, target?.path ?? remote, start, error, options)
   }
 }
 
-/**
- * Download a folder from remote server.
- * Strategy: compress on remote → download tar.gz → decompress locally.
- */
+async function downloadFolderWithSftp(
+  client: Client, sftp: SFTPWrapper, remote: string, local: string, deadline: TransferDeadline,
+  start: number, options?: FolderTransferOptions,
+): Promise<TransferResult> {
+  const posix = getDialect(options?.sessionKey).kind === "posix"
+  let target: Target | undefined
+  try {
+    const source = folderTarget(remotePath(remote, options?.sessionKey))
+    const stats = await remoteStat(sftp, source, deadline)
+    if (!stats || typeOf(stats.mode) !== "directory") throw new Error(`Remote path is not a directory: ${remote}`)
+    const requested = join(local, pathPosix.basename(source))
+    target = await checkLocalOverwrite(requested, options?.overwrite ?? "overwrite", "directory", deadline)
+    const path = posix ? local : target.path
+    if (target.skip) return result(remote, local, target, path, "directory", start, "downloaded")
+
+    const stage = stagingPath(target.path, true)
+    mkdirSync(dirname(stage), { recursive: true })
+    mkdirSync(stage, { mode: 0o700 })
+    let retainStage = false
+    try {
+      const bytes = posix
+        ? await downloadFolderTar(client, sftp, source, stage, deadline, options)
+        : await downloadFolderTree(sftp, source, stage, deadline, options)
+      if (target.prior && !target.backupPath) await mergeLocalTree(target.path, stage, deadline)
+      await publishLocal(stage, target, "directory", deadline, localState)
+      retainStage = true
+      return result(remote, local, target, path, "directory", start, "downloaded", bytes)
+    } catch (error) {
+      retainStage = error instanceof TransferOutcomeUnknownError
+      throw error
+    } finally {
+      if (!retainStage) await removeLocalTree(stage, deadline)
+    }
+  } catch (error) {
+    return folderFailure(remote, local, target, posix ? local : target?.path ?? local, start, error, options)
+  }
+}
+
 export async function downloadFolder(
-  client: Client,
-  remotePath: string,
-  localPath: string,
-  options?: FolderTransferOptions,
+  client: Client, remote: string, local: string, options?: FolderTransferOptions,
 ): Promise<TransferResult> {
-  const startTime = Date.now()
-  const timeout = options?.timeout ?? DEFAULT_FOLDER_TRANSFER_TIMEOUT_MS
-  options = { ...options, timeout }
-  const compressionLevel = validateCompressionLevel(options?.compressionLevel)
-
-  // 非 posix 方言：走 SFTP 递归（远端无可靠 tar 链）
-  if (getDialect(options?.sessionKey).kind !== "posix") {
-    return downloadFolderSftp(client, remotePath, localPath, options)
-  }
-
-  const folderName = basename(remotePath)
-  const remoteTmp = `${remoteTempDir(options?.sessionKey)}/ssh-download-${randomUUID().slice(0, 8)}.tar.gz`
-  const tmpFile = join(tmpdir(), `ssh-download-${randomUUID().slice(0, 8)}.tar.gz`)
-  const scope = createTransferScope()
-  scope.localTempFiles.push(tmpFile)
-  scope.remoteTempPaths.push(remoteTmp)
-  const requestedExtractPath = join(localPath, folderName)
-  let finalExtractPath = requestedExtractPath
-  let downloadResult: TransferResult | null = null
-  let targetDecision: LocalOverwriteDecision | undefined
-
+  const start = Date.now()
+  const deadline = new TransferDeadline(options?.timeout ?? DEFAULT_FOLDER_TRANSFER_TIMEOUT_MS)
+  validateCompressionLevel(options?.compressionLevel)
   try {
-    const isDir = await remoteIsDir(client, remotePath, options?.sessionKey)
-    if (!isDir) {
-      throw new Error(`Remote path is not a directory: ${remotePath}`)
-    }
-
-    targetDecision = checkLocalDirectoryOverwrite(requestedExtractPath, options)
-    finalExtractPath = targetDecision.targetPath
-    if (!targetDecision.proceed) {
-      return {
-        success: true, path: localPath, finalPath: finalExtractPath, requestedPath: localPath,
-        sourcePath: remotePath, action: "skipped", targetType: "directory",
-        overwriteStrategy: targetDecision.strategy, skipped: true, size: 0,
-        duration: Date.now() - startTime,
-      }
-    }
-
-    const remoteParent = dirname(remotePath)
-
-    let tarOptions: string[] = []
-    if (options?.skipSymlinks) tarOptions = ["--no-recursion", "--ignore-failed-read"]
-    else if (options?.followSymlinks) tarOptions = ["--dereference"]
-
-    // GNU tar -I gzip -N 不可用时（BSD/busybox）降级为 -czf（默认压缩级别）
-    let compressCmd = `tar -I ${shellQuote(`gzip -${compressionLevel}`)} -cf ${shellQuote(remoteTmp)} ${tarOptions.join(" ")} -C ${shellQuote(remoteParent)} ${shellQuote(folderName)}`
-    let compressResult = await remoteExec(client, compressCmd, { timeout, splitSemicolons: false, sessionKey: options?.sessionKey, force: true })
-    if (compressResult.code !== 0) {
-      compressCmd = `tar -czf ${shellQuote(remoteTmp)} ${tarOptions.join(" ")} -C ${shellQuote(remoteParent)} ${shellQuote(folderName)}`
-      compressResult = await remoteExec(client, compressCmd, { timeout, splitSemicolons: false, sessionKey: options?.sessionKey, force: true })
-    }
-    if (compressResult.code !== 0) {
-      throw new Error(`Failed to compress ${remotePath}: ${compressResult.stderr.trim() || `exit code ${compressResult.code}`}`)
-    }
-
-    const sizeResult = await remoteExec(client, `stat -c %s ${shellQuote(remoteTmp)} 2>/dev/null || wc -c < ${shellQuote(remoteTmp)}`, { timeout: 10000, splitSemicolons: false, sessionKey: options?.sessionKey, force: true })
-    if (sizeResult.code !== 0) {
-      throw new Error(`Failed to determine archive size ${remoteTmp}: ${sizeResult.stderr.trim() || `exit code ${sizeResult.code}`}`)
-    }
-    const remoteSize = parseInt(sizeResult.stdout.trim()) || 0
-    if (remoteSize <= 0) {
-      throw new Error(`Remote archive is empty: ${remoteTmp}`)
-    }
-    log("transfer", `Compressed on remote: ${remotePath} -> ${remoteTmp} (${remoteSize} bytes)`)
-
-    downloadResult = await downloadFile(client, remoteTmp, tmpFile, {
-      onProgress: options?.onProgress
-        ? (p) => options.onProgress!({ ...p, filename: `${folderName}/ (downloading archive)` })
-        : undefined,
-      timeout,
-      sessionKey: options?.sessionKey,
-    })
-    const archiveChecksum = await sha256File(tmpFile)
-
-    // Validate archive members before extracting locally.
-    const list = await runTarList(["-tzf", tmpFile], { timeout: 30000, scope })
-    if (list.code !== 0) {
-      throw new Error(`Failed to inspect archive members: ${list.stderr.trim()}`)
-    }
-    assertTarMembersWithin(list.members, finalExtractPath)
-
-    if (!existsSync(finalExtractPath)) {
-      mkdirSync(finalExtractPath, { recursive: true })
-    }
-    const extract = await runTar(
-      ["-xzf", tmpFile, "-C", finalExtractPath, "--strip-components=1"],
-      { timeout, scope },
-    )
-    if (extract.code !== 0) {
-      throw new Error(`Failed to extract ${tmpFile}: ${extract.stderr.trim()}`)
-    }
-
-    const duration = Date.now() - startTime
-    log("transfer", `Folder download complete: ${remotePath} -> ${finalExtractPath} (${duration}ms)`)
-    return {
-      success: true, path: localPath, finalPath: finalExtractPath, requestedPath: localPath,
-      sourcePath: remotePath, action: "downloaded", targetType: "directory",
-      overwriteStrategy: targetDecision.strategy,
-      overwritten: targetDecision.existed && !targetDecision.renamed && !targetDecision.backupPath,
-      renamed: targetDecision.renamed, backupPath: targetDecision.backupPath,
-      sourceBytes: remoteSize, bytesTransferred: downloadResult.size,
-      checksum: { algorithm: "sha256", destination: archiveChecksum },
-      verification: { sizeMatched: downloadResult.size === remoteSize },
-      size: downloadResult.size, duration,
-    }
-  } catch (err: any) {
-    log("transfer", `Folder download failed: ${err.message}`)
-    return {
-      success: false, path: localPath, finalPath: finalExtractPath, requestedPath: localPath,
-      sourcePath: remotePath, action: "failed", targetType: "directory",
-      overwriteStrategy: targetDecision?.strategy ?? options?.overwrite,
-      renamed: targetDecision?.renamed, backupPath: targetDecision?.backupPath,
-      size: downloadResult?.size ?? 0, duration: Date.now() - startTime, error: err.message,
-    }
-  } finally {
-    await cleanupTransferScope(scope, client)
+    return await withSftp(client, deadline, (sftp) => downloadFolderWithSftp(client, sftp, remote, local, deadline, start, options))
+  } catch (error) {
+    return folderFailure(remote, local, undefined, local, start, error, options)
   }
 }
 
-/**
- * Smart upload: automatically detects whether local path is a file or a folder,
- * and dispatches to the right underlying method.
- *
- * - File  → streaming SFTP upload (large files) or direct read/write (small files)
- * - Folder → tar+gzip local → upload archive → untar on remote
- */
 export async function upload(
-  client: Client,
-  localPath: string,
-  remotePath: string,
-  options?: FolderTransferOptions,
+  client: Client, local: string, remote: string, options?: FolderTransferOptions,
 ): Promise<TransferResult> {
-  if (!existsSync(localPath)) {
-    throw new Error(`Local path does not exist: ${localPath}`)
-  }
-  const statInfo = statSync(localPath)
-  if (statInfo.isDirectory()) {
-    return uploadFolder(client, localPath, remotePath, options)
-  }
-  const fileOptions: FileTransferOptions = {
-    onProgress: options?.onProgress,
-    mode: undefined,
-    timeout: options?.timeout,
-    overwrite: options?.overwrite,
-    fileSizeThreshold: options?.fileSizeThreshold,
-    skipSymlinks: options?.skipSymlinks,
-    lineEnding: options?.lineEnding,
-    encoding: options?.encoding,
-    sourceEncoding: options?.sourceEncoding,
-    sessionKey: options?.sessionKey,
-  }
-  return uploadFile(client, localPath, remotePath, fileOptions)
+  if (!existsSync(local)) throw new Error(`Local path does not exist: ${local}`)
+  return statSync(local).isDirectory()
+    ? uploadFolder(client, local, remote, options)
+    : uploadFile(client, local, remote, options)
 }
 
-/**
- * Smart download: automatically detects whether remote path is a file or a folder,
- * and dispatches to the right underlying method.
- *
- * - File  → streaming SFTP download
- * - Folder → tar+gzip on remote → download archive → untar locally
- */
 export async function download(
-  client: Client,
-  remotePath: string,
-  localPath: string,
-  options?: FolderTransferOptions,
+  client: Client, remote: string, local: string, options?: FolderTransferOptions,
 ): Promise<TransferResult> {
-  const isDir = await remoteIsDir(client, remotePath, options?.sessionKey)
-  if (isDir) {
-    return downloadFolder(client, remotePath, localPath, options)
-  }
-  const fileOptions: FileTransferOptions = {
-    onProgress: options?.onProgress,
-    mode: undefined,
-    timeout: options?.timeout,
-    overwrite: options?.overwrite,
-    fileSizeThreshold: options?.fileSizeThreshold,
-    skipSymlinks: options?.skipSymlinks,
-    lineEnding: options?.lineEnding,
-    encoding: options?.encoding,
-    sourceEncoding: options?.sourceEncoding,
-    sessionKey: options?.sessionKey,
-  }
-  return downloadFile(client, remotePath, localPath, fileOptions)
+  const start = Date.now()
+  // Classification uses the same budget as the selected transfer. Without an
+  // explicit timeout retain the 5-minute folder and 2-minute file defaults.
+  const classification = new TransferDeadline(options?.timeout ?? DEFAULT_FILE_TRANSFER_TIMEOUT_MS)
+  const source = remotePath(remote, options?.sessionKey)
+  return withSftp(client, classification, async (sftp) => {
+    const stat = await remoteStat(sftp, source, classification)
+    if (stat && typeOf(stat.mode) === "directory") {
+      validateCompressionLevel(options?.compressionLevel)
+      const deadline = options?.timeout === undefined
+        ? new TransferDeadline(DEFAULT_FOLDER_TRANSFER_TIMEOUT_MS - (Date.now() - start))
+        : classification
+      return downloadFolderWithSftp(client, sftp, remote, local, deadline, start, options)
+    }
+    const target = await localFileTarget(source, local, classification, options)
+    if (target.skip) return result(remote, local, target, target.path, "file", start, "downloaded")
+    return downloadFileWithSftp(sftp, source, local, target, options, classification, start)
+  })
 }
 
-/**
- * Generic smart transfer: automatically detects file vs folder.
- * Provided for back-compat with existing callers that pass an explicit direction.
- */
-export async function transfer(
-  client: Client,
-  source: string,
-  destination: string,
-  direction: "up" | "down",
-  options?: FolderTransferOptions,
+export function transfer(
+  client: Client, source: string, destination: string, direction: "up" | "down", options?: FolderTransferOptions,
 ): Promise<TransferResult> {
-  if (direction === "up") {
-    return upload(client, source, destination, options)
-  }
-  return download(client, source, destination, options)
+  return direction === "up" ? upload(client, source, destination, options) : download(client, source, destination, options)
 }

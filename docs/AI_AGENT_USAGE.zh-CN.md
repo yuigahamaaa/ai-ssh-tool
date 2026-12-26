@@ -12,7 +12,7 @@
 6. 命令配方保存、修改、删除是持久化操作，内部有跨进程文件锁；仍然不要反复并发写同一个 `project + name`。
 7. 测试、构建、安装、脚本、部署、迁移、服务启动默认串行。
 8. `if_busy="run_anyway"` 只在确认任务彼此独立时使用。
-9. `scheduler="bypass"` 是紧急逃生口，少用。
+9. `scheduler="bypass"` 和 `if_busy="run_anyway"` 仍受同一目标的容量和锁限制。看到 queued 就保留原任务号。文件发布遇到结果未知时，先核对目标、备份和暂存文件，不自动重传。
 10. queued 不是失败，不要重复提交同一命令。
 11. wait timeout 不是失败，用同一个 `taskId` 查状态。
 12. 输出被截断时读 `stdoutPath` / `stderrPath`，不要重跑命令。

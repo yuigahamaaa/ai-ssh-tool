@@ -40,17 +40,7 @@ describe("assertTarMembersWithin", () => {
 })
 
 function makeMockClient() {
-  const client = new EventEmitter() as any
-  client.exec = mock.fn((_cmd: string, cb: Function) => {
-    const stream = new EventEmitter() as any
-    stream.stderr = new EventEmitter()
-    stream.write = mock.fn(() => {})
-    stream.close = mock.fn(() => stream.emit("close", 0))
-    cb(null, stream)
-    process.nextTick(() => stream.emit("close", 0))
-    return stream
-  })
-  return client
+  return makeSftpClient(new Map()).client
 }
 
 function makeMockSpawn() {
@@ -76,23 +66,25 @@ function makeMockSpawn() {
  */
 function makeSftpClient(remoteFs: Map<string, Buffer>) {
   const calls = { mkdirs: [] as string[], puts: [] as string[] }
+  const directories = new Set<string>()
   const sftp: any = new EventEmitter()
   sftp.end = () => {}
   sftp.mkdir = (p: string, optsOrCb: any, maybeCb?: any) => {
     const cb = typeof optsOrCb === "function" ? optsOrCb : maybeCb
     calls.mkdirs.push(String(p))
+    directories.add(p)
     cb(null)
   }
   sftp.readdir = (p: string, cb: any) => {
     const dir = String(p).replace(/\/+$/, "")
     const prefix = dir === "" ? "" : `${dir}/`
     const seen = new Map<string, boolean>()
-    for (const path of remoteFs.keys()) {
+    for (const path of [...remoteFs.keys(), ...directories]) {
       if (!path.startsWith(prefix)) continue
       const rest = path.slice(prefix.length)
       const seg = rest.split("/")[0]
       if (!seg) continue
-      if (rest.includes("/")) seen.set(seg, true)
+      if (rest.includes("/") || directories.has(path)) seen.set(seg, true)
       else if (!seen.has(seg)) seen.set(seg, false)
     }
     cb(null, [...seen.entries()].map(([filename, isDir]) => ({
@@ -100,7 +92,30 @@ function makeSftpClient(remoteFs: Map<string, Buffer>) {
       attrs: { isDirectory: () => isDir, isSymbolicLink: () => false },
     })))
   }
-  sftp.stat = (p: string, cb: any) => cb(null, { size: remoteFs.get(String(p))?.length ?? 0, mode: 0o644 })
+  sftp.stat = (p: string, cb: any) => {
+    if (directories.has(p) || [...remoteFs.keys()].some((key) => key.startsWith(p + "/"))) {
+      return cb(null, { size: 0, mode: 0o040755 })
+    }
+    const data = remoteFs.get(p)
+    return data ? cb(null, { size: data.length, mode: 0o100644 }) : cb(Object.assign(new Error("missing"), { code: 2 }))
+  }
+  sftp.rename = (from: string, to: string, cb: any) => {
+    for (const dir of [...directories]) {
+      if (dir === from || dir.startsWith(from + "/")) {
+        directories.delete(dir)
+        directories.add(to + dir.slice(from.length))
+      }
+    }
+    for (const [path, data] of remoteFs) {
+      if (path === from || path.startsWith(from + "/")) {
+        remoteFs.delete(path)
+        remoteFs.set(to + path.slice(from.length), data)
+      }
+    }
+    cb()
+  }
+  sftp.rmdir = (path: string, cb: any) => { directories.delete(path); cb() }
+  sftp.unlink = (path: string, cb: any) => { remoteFs.delete(path); cb() }
   sftp.createReadStream = (p: string) => {
     const r = new Readable({ read() {} })
     process.nextTick(() => { r.push(remoteFs.get(String(p)) ?? Buffer.from("")); r.push(null) })
@@ -109,6 +124,7 @@ function makeSftpClient(remoteFs: Map<string, Buffer>) {
   sftp.createWriteStream = (p: string) => {
     calls.puts.push(String(p))
     const w = new Writable({ write(chunk, _enc, cb) { remoteFs.set(String(p), Buffer.concat([remoteFs.get(String(p)) ?? Buffer.alloc(0), chunk])); cb() } })
+    process.nextTick(() => w.emit("open"))
     return w
   }
   sftp.fastPut = (_l: string, r: string, _o: any, cb: any) => cb(null)
@@ -213,8 +229,8 @@ describe("folder transfer via SFTP recursion (non-posix dialect)", () => {
       assert.ok(calls.mkdirs.length >= 1, `expected remote mkdir calls, got ${JSON.stringify(calls.mkdirs)}`)
       // 嵌套子目录的父目录必须被递归 mkdir，否则真实 SFTP put 会 ENOENT
       assert.ok(
-        calls.mkdirs.includes("C:/remote/dir/sub"),
-        `expected nested parent mkdir C:/remote/dir/sub, got ${JSON.stringify(calls.mkdirs)}`,
+        calls.mkdirs.some((path) => /^C:\/remote\/\.ssh-tool-tmp-[^/]+\/sub$/.test(path)),
+        `expected nested parent mkdir in the staging directory, got ${JSON.stringify(calls.mkdirs)}`,
       )
       assert.equal(remoteFs.get("C:/remote/dir/a.txt")?.toString(), "aaa")
       assert.equal(remoteFs.get("C:/remote/dir/sub/b.txt")?.toString(), "bbb")

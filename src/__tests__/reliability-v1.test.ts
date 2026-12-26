@@ -699,6 +699,8 @@ describe("daemon output decoding / late channels (v1)", () => {
     const root = makeTempRoot("ssh-bg-late-")
     let callback: ((err: any, stream: any) => void) | null = null
     const daemon = new SSHDaemon({ pipePath: join(root, "d.sock") })
+    let released = 0
+    ;(daemon as any).acquireSessionActivity = () => () => { released++ }
     ;(daemon as any).resolveTaskConnection = () => ({
       getFinalClient: () => ({
         exec: (_cmd: string, cb: any) => { callback = cb },
@@ -726,6 +728,7 @@ describe("daemon output decoding / late channels (v1)", () => {
       assert.equal(outputs, 0)
       assert.equal(terminals, 1)
       assert.equal(terminalCode, 143)
+      assert.equal(released, 1)
 
       // Task timeoutMs is honored even when exec callback never arrives.
       let timeoutTerminal: { code: number; signal?: string; at: number } | null = null
@@ -740,6 +743,7 @@ describe("daemon output decoding / late channels (v1)", () => {
       assert.ok(timeoutTerminal, "background timeout must fire")
       const t: { code: number; signal?: string; at: number } = timeoutTerminal!
       assert.equal(t.code, 124)
+      assert.equal(released, 2)
       assert.ok(t.at - started < 500, `background timeout should respect timeoutMs, took ${t.at - started}ms`)
     } finally {
       await daemon.shutdown().catch(() => {})

@@ -237,6 +237,7 @@ export class ExecTaskManager {
       host?: string
       /** 远端方言缓存键（user@host:port），用于选择远端 shell 方言。 */
       sessionKey?: string
+      ifBusy?: "fail"
       /** 内部受控操作（如传输管线的守卫清理）跳过 scheduler 风险确认。 */
       force?: boolean
     }
@@ -428,6 +429,7 @@ export class ExecTaskManager {
         command,
         ...(options?.cwd ? { cwd: options.cwd } : {}),
         scheduler: "bypass",
+        ifBusy: options?.ifBusy,
         reason: "exec-task-manager facade",
         background: taskType === "background",
         ...(options?.force === true ? { force: true } : {}),

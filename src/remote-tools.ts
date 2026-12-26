@@ -207,14 +207,23 @@ export async function assertRemotePathAllowedWithSymlinkCheck(
   client: Client,
   path: string,
   policy?: SecurityPolicy,
+  signal?: AbortSignal,
 ): Promise<void> {
   checkBlockedPath(path, policy)
   if (!policy?.blockedPaths || policy.blockedPaths.length === 0) return
-  const fs = await createRemoteFs(client)
+  const fs = await createRemoteFs(client, signal)
+  let abort: (() => void) | undefined
   try {
-    const canonical = await fs.realPath(path)
+    signal?.throwIfAborted()
+    const canonical = await new Promise<string>((resolve, reject) => {
+      abort = () => reject(signal?.reason)
+      signal?.addEventListener("abort", abort, { once: true })
+      fs.realPath(path).then(resolve, reject)
+    })
+    signal?.throwIfAborted()
     if (canonical && canonical !== path) checkBlockedPath(canonical, policy)
   } finally {
+    if (abort) signal?.removeEventListener("abort", abort)
     fs.close()
   }
 }

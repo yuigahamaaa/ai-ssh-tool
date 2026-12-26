@@ -93,6 +93,11 @@ export class LockManager {
     return false
   }
 
+  hostForLock(lockId: string): string | undefined {
+    const key = this.lockIdToKey.get(lockId)
+    return key ? this.locks.get(key)?.hostId : undefined
+  }
+
   releaseForTask(taskId: string): void {
     const toRemove: string[] = []
     for (const [key, lock] of this.locks.entries()) {

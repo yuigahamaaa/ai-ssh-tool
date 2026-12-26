@@ -106,7 +106,7 @@ describe("Concurrency Tests", () => {
     it("multiple tiny tasks from different agents all run_now concurrently", () => {
       const persistence = new PersistenceStore(join(tmpDir, "p1"))
       const runner = new TrackRunner()
-      const s = trackScheduler(new SchedulerService({ persistence, runner, outputStore: new OutputStore(join(tmpDir, "o1")), eventLog: new EventLog(join(tmpDir, "events-o1")) }))
+      const s = trackScheduler(new SchedulerService({ persistence, runner, outputStore: new OutputStore(join(tmpDir, "o1")), eventLog: new EventLog(join(tmpDir, "events-o1")), maxTotalRunning: 20 }))
 
       const results: { action: string }[] = []
       for (let i = 0; i < 20; i++) {

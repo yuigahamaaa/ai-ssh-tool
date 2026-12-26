@@ -73,15 +73,28 @@ export interface RemoteFs {
 /**
  * Create a remote filesystem backed by an SSH2 SFTP session
  */
-export function createRemoteFs(client: Client): Promise<RemoteFs> {
+export function createRemoteFs(client: Client, signal?: AbortSignal): Promise<RemoteFs> {
   return new Promise((resolve, reject) => {
-    client.sftp((err, sftp) => {
-      if (err) {
-        reject(new Error(`Failed to open SFTP: ${err.message}`))
-        return
-      }
-      resolve(new SftpFs(sftp))
-    })
+    signal?.throwIfAborted()
+    const abort = () => reject(signal?.reason)
+    signal?.addEventListener("abort", abort, { once: true })
+    try {
+      client.sftp((err, sftp) => {
+        signal?.removeEventListener("abort", abort)
+        if (signal?.aborted) {
+          try { sftp?.end() } catch { /* best effort */ }
+          return
+        }
+        if (err) {
+          reject(new Error(`Failed to open SFTP: ${err.message}`))
+          return
+        }
+        resolve(new SftpFs(sftp))
+      })
+    } catch (err) {
+      signal?.removeEventListener("abort", abort)
+      reject(err)
+    }
   })
 }
 

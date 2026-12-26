@@ -42,16 +42,7 @@ function unwrapExecCommand(raw: string): string {
   return quoted.slice(1, -1).replace(/'\\''/g, "'")
 }
 
-/** 解码 PowerShell -EncodedCommand 的 base64（UTF-16LE），供方言断言使用。 */
-function decodePsEncodedCommand(raw: string): string | null {
-  const match = raw.match(/-EncodedCommand ([A-Za-z0-9+/=]+)/)
-  if (!match) return null
-  try {
-    return Buffer.from(match[1], "base64").toString("utf16le")
-  } catch {
-    return null
-  }
-}
+const sftpCalls: Array<{ action: string; from: string; to?: string }> = []
 
 function createTestServer(): Promise<{
   server: InstanceType<typeof Server>
@@ -139,14 +130,24 @@ function createTestServer(): Promise<{
               handles.delete(h); sftpStream.status(reqId, 0)
             })
             sftpStream.on("RENAME", (reqId: any, oldPath: any, newPath: any) => {
+              sftpCalls.push({ action: "rename", from: oldPath, to: newPath })
+              if (memFs.has(newPath)) { sftpStream.status(reqId, 4); return }
               const data = memFs.get(oldPath)
               if (!data) { sftpStream.status(reqId, 2); return }
               memFs.set(newPath, data); memFs.delete(oldPath); sftpStream.status(reqId, 0)
             })
-            sftpStream.on("STAT", (reqId: any, path: any) => {
+            const statPath = (reqId: any, path: any) => {
               const data = memFs.get(path)
               if (data) sftpStream.attrs(reqId, { mode: 0o100644, size: data.length, uid: 0, gid: 0, atime: 0, mtime: 0 })
               else sftpStream.status(reqId, 2)
+            }
+            sftpStream.on("STAT", statPath)
+            sftpStream.on("LSTAT", (reqId: number, path: string) => {
+              sftpCalls.push({ action: "lstat", from: path })
+              statPath(reqId, path)
+            })
+            sftpStream.on("REMOVE", (reqId: any, path: string) => {
+              sftpStream.status(reqId, memFs.delete(path) ? 0 : 2)
             })
             sftpStream.on("REALPATH", (reqId: any, path: any) => {
               sftpStream.name(reqId, [{ filename: path, longname: "", attrs: {} as any }])
@@ -297,26 +298,28 @@ describe("File Transfer - Overwrite Strategies", () => {
     assert.equal(memFs.get("/remote/uploads/skip-dir-target.txt")?.toString(), "old content")
   })
 
-  it("uses a PowerShell Move-Item for the backup overwrite when the session dialect is powershell", async () => {
+  it("uses acknowledged SFTP backup and stage renames in a PowerShell session", async () => {
     putCachedDialect("u@h:22", { kind: "powershell", sub: "powershell", detectedAt: Date.now() })
     try {
       const localPath = join(tmpDir, "ps-backup.txt")
       writeFileSync(localPath, "new content")
       memFs.set("/remote/ps-backup.txt", Buffer.from("old content"))
       execCommands.length = 0
-      // 探测序列：remoteIsDir(FILE) → remotePathExists(YES) → backup move
-      remoteExecQueue.push({ stdout: "FILE\n" })
-      remoteExecQueue.push({ stdout: "YES\n" })
-      remoteExecQueue.push({ stdout: "" })
+      sftpCalls.length = 0
       const result = await uploadFile(conn.getFinalClient(), localPath, "/remote/ps-backup.txt", {
         overwrite: "backup",
         sessionKey: "u@h:22",
       })
       assert.equal(result.success, true)
-      assert.ok(
-        execCommands.some((c) => (decodePsEncodedCommand(c) ?? c).includes("Move-Item -LiteralPath")),
-        `expected PowerShell Move-Item backup, got: ${JSON.stringify(execCommands)}`,
-      )
+      assert.equal(result.backupPath, "/remote/ps-backup.txt.bak")
+      assert.equal(memFs.get("/remote/ps-backup.txt.bak")?.toString(), "old content")
+      assert.equal(memFs.get("/remote/ps-backup.txt")?.toString(), "new content")
+      const renames = sftpCalls.filter(({ action }) => action === "rename")
+      assert.equal(renames[0]?.from, "/remote/ps-backup.txt")
+      assert.equal(renames[0]?.to, "/remote/ps-backup.txt.bak")
+      assert.match(renames[1]?.from ?? "", /\.ssh-tool-tmp-/)
+      assert.equal(renames[1]?.to, "/remote/ps-backup.txt")
+      assert.deepEqual(execCommands, [])
     } finally {
       clearDialectCache()
     }
@@ -438,10 +441,11 @@ describe("File Transfer - Download Basic", () => {
     assert.equal(readFileSync(expectedPath, "utf8"), "report content")
   })
 
-  it("uses PowerShell-aware remote probes when the session dialect is powershell", async () => {
+  it("uses a no-follow SFTP probe when the session dialect is PowerShell", async () => {
     putCachedDialect("u@h:22", { kind: "powershell", sub: "powershell", detectedAt: Date.now() })
     try {
       execCommands.length = 0
+      sftpCalls.length = 0
       memFs.set("/remote/win.txt", Buffer.from("win data"))
       const localPath = join(tmpDir, `dl-win-${Date.now()}.txt`)
       try {
@@ -453,12 +457,8 @@ describe("File Transfer - Download Basic", () => {
       } finally {
         try { unlinkSync(localPath) } catch {}
       }
-      // skipSymlinks 触发的软链探测应使用 PS 语义（Get-Item），而非 POSIX test -L。
-      // 协议层看到的是 -EncodedCommand 包装，需先解码再断言。
-      assert.ok(
-        execCommands.some((c) => (decodePsEncodedCommand(c) ?? c).includes("Get-Item -LiteralPath")),
-        `expected PowerShell symlink probe, got: ${JSON.stringify(execCommands)}`,
-      )
+      assert.ok(sftpCalls.some(({ action, from }) => action === "lstat" && from === "/remote/win.txt"))
+      assert.deepEqual(execCommands, [])
     } finally {
       clearDialectCache()
     }

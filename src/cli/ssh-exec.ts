@@ -35,11 +35,11 @@ import { DaemonClient } from "../daemon-client.js"
 import { createRequest } from "../ipc-protocol.js"
 import { upload, download } from "../file-transfer.js"
 import { enableDebug, log, logError, printErrorAndLogPath } from "../logger.js"
-import type { ScheduleRequest, AgentIdentity, HostIdentity, TaskIntent, TaskCost, TaskUrgency } from "../scheduler/types.js"
+import type { AgentIdentity, TaskIntent, TaskCost, TaskUrgency } from "../scheduler/types.js"
 import { ProfileManager } from "../profile-manager.js"
 import type { SSHHostKeyOptions, SSHProfile } from "../types.js"
 import { printScheduledResponse, printScheduleError } from "./scheduled-result.js"
-import { profileToLegacyConfigJson, targetIdentityHash } from "../mcp-scheduler-contract.js"
+import { createHostIdentity, createScheduleRequest, profileToLegacyConfigJson } from "../scheduler/connection-contract.js"
 
 interface HostConfig extends SSHHostKeyOptions {
   host: string
@@ -170,11 +170,12 @@ function parseArgs(): {
 
 调度参数:
 	  --submit                    持久化受理后返回任务 ID
-	  --scheduler auto|bypass     默认 auto；bypass 跳过排队但仍记录任务
+	  --scheduler auto|bypass     默认 auto；两种模式均遵守主机容量与锁
 	  --intent ${INTENTS.join("|")}
 	  --cost ${COSTS.join("|")}
 	  --urgency ${URGENCIES.join("|")}
 	  --if-busy run_anyway|wait|queue|fail
+	                              容量满或有锁冲突时，run_anyway 仍排队
 	  --cwd <dir>                 远端工作目录
 	  --timeout <ms>              命令超时毫秒
 
@@ -442,19 +443,9 @@ async function execScheduledCommand(
       id: `cli-${process.pid}-${Date.now()}`,
       clientType: "cli",
     }
-    const hostKey = targetIdentityHash(config.target)
-    const hostIdentity: HostIdentity = {
-      id: hostKey,
-      profileKey: hostKey,
-      targetHost: config.target.host,
-      targetUser: config.target.username,
-      displayName: opts.profileName ?? config.target.host,
-    }
+    const hostIdentity = createHostIdentity(config.target, opts.profileName ?? config.target.host)
 
-    const scheduleReq: ScheduleRequest = {
-      agent: agentIdentity,
-      host: hostIdentity,
-      sessionId,
+    const scheduleReq = createScheduleRequest(agentIdentity, hostIdentity, sessionId, {
       command,
       cwd: opts.cwd,
       reason: opts.reason,
@@ -465,7 +456,7 @@ async function execScheduledCommand(
       scheduler: opts.scheduler,
       timeoutMs: opts.timeout,
       force: opts.force,
-    }
+    })
 
     const request = scheduleReq as unknown as Record<string, unknown>
     const schedResp = opts.submit ? await client.submitSchedule(request) : await client.schedule(request)
@@ -595,70 +586,53 @@ export async function handleDaemonTransfer(args: string[]): Promise<void> {
       return (connectResp.data as any).sessionId as string
     }
 
-    // Connect → validate → transfer, with one retry on connection errors.
-    // Mirrors the resilience ssh_exec gets from going through the scheduler
-    // (which calls connectHostJson on every invocation).
-    let lastError: Error | undefined
+    // Reconnect only while probing the session, before sending any transfer.
     for (let attempt = 0; attempt < 2; attempt++) {
       const sessionId = await doConnect()
-
-      // Validate the session is actually alive before attempting the
-      // (potentially large) transfer.
-      const execResp = await client.exec(sessionId, "echo ok", 5000)
-      if (!execResp.ok) {
-        lastError = new Error(`Session validation failed: ${(execResp as any).error}`)
-        if (attempt === 0) {
-          console.error(`[ssh-exec] Session validation failed, reconnecting...`)
-          continue
-        }
-        break
-      }
-
-      if (attempt === 0) {
-        console.error(`[ssh-exec] Connected, starting ${action}...`)
-      } else {
-        console.error(`[ssh-exec] Reconnected, retrying ${action}...`)
-      }
-
-      const transferDeadlineMs = timeout ?? 5 * 60 * 1000
-      const result = await client.send(
-        createRequest("transfer", {
-          sessionId,
-          action,
-          localPath,
-          remotePath,
-          options: {
-            compressionLevel,
-            overwrite,
-            skipSymlinks,
-            lineEnding,
-            encoding,
-            timeout,
-          },
-        }),
-        transferDeadlineMs + 10_000,
-      )
-
-      if (result.ok) {
-        const data = result.data as any
-        console.log(JSON.stringify(data, null, 2))
-        return
-      }
-
-      const errMsg = (result as any).error ?? "unknown error"
-      // Retry only on connection-class errors; a "file not found" or
-      // "permission denied" should surface immediately.
-      const isConnErr = /not connected|socket closed|EPIPE|ECONNRESET|connection lost|Session .* is not connected/i.test(errMsg)
-      lastError = new Error(`Transfer failed: ${errMsg}`)
-      if (attempt === 0 && isConnErr) {
-        console.error(`[ssh-exec] Transfer failed with connection error, reconnecting...`)
+      try {
+        const validation = await client.exec(sessionId, "echo ok", 5000)
+        if (!validation.ok) throw new Error(validation.error)
+      } catch (err) {
+        if (attempt === 1) throw new Error(`Session validation failed: ${(err as Error).message}`)
+        console.error("[ssh-exec] Session validation failed, reconnecting...")
         continue
       }
-      break
-    }
 
-    console.error(lastError?.message ?? "Transfer failed")
-    process.exitCode = 1
+      console.error(`[ssh-exec] Connected, starting ${action}...`)
+      try {
+        const transferDeadlineMs = timeout ?? 5 * 60 * 1000
+        const result = await client.send(
+          createRequest("transfer", {
+            sessionId,
+            action,
+            localPath,
+            remotePath,
+            options: {
+              compressionLevel,
+              overwrite,
+              skipSymlinks,
+              lineEnding,
+              encoding,
+              timeout,
+            },
+          }),
+          transferDeadlineMs + 10_000,
+        )
+
+        if (result.ok) {
+          const data = result.data as { success?: boolean; outcome?: string }
+          console.log(JSON.stringify(data, null, 2))
+          if (data?.success === false || data?.outcome === "unknown") process.exitCode = 1
+          return
+        }
+        console.error(`Transfer failed: ${result.error}`)
+      } catch (err) {
+        const destination = action === "upload" ? remotePath : localPath
+        console.error(`Transfer response unavailable: ${(err as Error).message}. The transfer may have executed. Verify the destination ${destination} and any staging or backup paths before retrying.`)
+      }
+      process.exitCode = 1
+      return
+    }
   } catch (err: any) {
     console.error(`Error: ${err.message}`)
     process.exitCode = 1

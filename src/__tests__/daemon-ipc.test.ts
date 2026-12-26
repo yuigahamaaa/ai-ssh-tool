@@ -514,6 +514,10 @@ describe("Daemon IPC Tests", () => {
       assert.equal(second.ok, false);
       assert.match((second as any).error, /^RESOURCE_LIMIT_EXCEEDED:.*socket/i);
 
+      assert.equal((await client.getTaskStatus("missing-task")).ok, false);
+      assert.match((await client.getTaskStatus("missing-task") as any).error, /Task missing-task not found/);
+      assert.equal((await client.cancelTask("missing-task")).ok, true);
+
       execResolvers[0].resolve({ id: execResolvers[0].id, ok: true, data: {} });
       await first;
 

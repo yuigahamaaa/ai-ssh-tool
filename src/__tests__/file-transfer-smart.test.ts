@@ -42,6 +42,7 @@ const memDirs = new Set<string>()
 // Test code enqueues responses before triggering operations that
 // cause exec to be invoked (e.g. `test -d`, `tar ...`, `stat -c %s`).
 const execResponses: string[] = []
+let execCalls = 0
 
 function enqueueExecResponse(s: string) {
   execResponses.push(s)
@@ -51,6 +52,7 @@ function resetMemFs() {
   memFs.clear()
   memDirs.clear()
   execResponses.length = 0
+  execCalls = 0
 }
 
 function createTestServer(): Promise<{
@@ -82,6 +84,7 @@ function createTestServer(): Promise<{
             // serve responses in FIFO order from execResponses (enqueued by
             // the test). After all queued responses are consumed, we fall
             // back to a no-op success.
+            execCalls++
             const r = execResponses.shift()
             if (r !== undefined) {
               stream.write(r)
@@ -131,7 +134,7 @@ function createTestServer(): Promise<{
               if (!data) { sftpStream.status(reqId, 2); return }
               memFs.set(newPath, data); memFs.delete(oldPath); sftpStream.status(reqId, 0)
             })
-            sftpStream.on("STAT", (reqId: any, path: any) => {
+            const statPath = (reqId: any, path: any) => {
               if (memDirs.has(path)) {
                 sftpStream.attrs(reqId, { mode: 0o040755, size: 0, uid: 0, gid: 0, atime: 0, mtime: 0 })
                 return
@@ -139,6 +142,19 @@ function createTestServer(): Promise<{
               const data = memFs.get(path)
               if (data) sftpStream.attrs(reqId, { mode: 0o100644, size: data.length, uid: 0, gid: 0, atime: 0, mtime: 0 })
               else sftpStream.status(reqId, 2)
+            }
+            sftpStream.on("STAT", statPath)
+            sftpStream.on("LSTAT", statPath)
+            sftpStream.on("REMOVE", (reqId: any, path: string) => {
+              sftpStream.status(reqId, memFs.delete(path) ? 0 : 2)
+            })
+            sftpStream.on("MKDIR", (reqId: number, path: string) => {
+              if (memDirs.has(path)) { sftpStream.status(reqId, 4); return }
+              memDirs.add(path)
+              sftpStream.status(reqId, 0)
+            })
+            sftpStream.on("RMDIR", (reqId: number, path: string) => {
+              sftpStream.status(reqId, memDirs.delete(path) ? 0 : 2)
             })
             sftpStream.on("REALPATH", (reqId: any, path: any) => {
               sftpStream.name(reqId, [{ filename: path, longname: "", attrs: {} as any }])
@@ -263,36 +279,20 @@ describe("Smart Transfer (upload/download auto-detect)", () => {
     })
 
     it("auto-dispatches to downloadFolder for a remote folder", async () => {
-      // remoteIsDir() runs `test -d <path>` and parses the output.
-      // We pre-load the response so download() sees "DIR" and dispatches
-      // to downloadFolder. After dispatch, the folder code will try to
-      // run `tar` on the remote, then stat, then sftp download of the
-      // archive, then local untar. The mock sftp has no archive, so the
-      // download should fail — but it must have taken the folder path.
       resetMemFs()
-      enqueueExecResponse("DIR\n")           // test -d  → DIR
-      enqueueExecResponse("ok\n")            // tar -czf → noop success
-      enqueueExecResponse("0\n")             // stat -c %s → 0
-      // subsequent calls (rm -f, etc) just need to return ok
-      enqueueExecResponse("ok\n")
-      enqueueExecResponse("ok\n")
-
+      memDirs.add("/remote/some-folder")
+      // The mock acknowledges tar but produces no archive. Verify the folder path executes it.
       const localPath = join(tmpDir, "downloaded-folder")
       const result = await download(conn.getFinalClient(), "/remote/some-folder", localPath)
-      // We don't care about success/failure here — only that the
-      // dispatch went through the folder path. That is proven by:
-      //   1) the exec queue being consumed (test -d consumed "DIR")
-      //   2) the result path being the local destination
       assert.equal(result.path, localPath)
-      // The first queued response was consumed (otherwise it would
-      // pollute later tests).
-      assert.equal(execResponses.length < 5, true, "exec queue should be partially drained")
+      assert.equal(result.targetType, "directory")
+      assert.equal(result.success, false)
+      assert.ok(execCalls >= 1, "folder transfer must attempt remote tar")
     })
 
     it("skips folder download when extracted destination exists and overwrite=skip", async () => {
       resetMemFs()
-      enqueueExecResponse("DIR\n")
-      enqueueExecResponse("DIR\n")
+      memDirs.add("/remote/some-folder")
       const localPath = join(tmpDir, "folder-skip-parent")
       const existingExtractedDir = join(localPath, "some-folder")
       mkdirSync(existingExtractedDir, { recursive: true })
@@ -305,13 +305,12 @@ describe("Smart Transfer (upload/download auto-detect)", () => {
       assert.equal(result.skipped, true)
       assert.equal(result.targetType, "directory")
       assert.equal(result.finalPath, existingExtractedDir)
-      assert.equal(execResponses.length, 0, "should not run tar/stat/download after skip")
+      assert.equal(execCalls, 0, "should not run tar after skip")
     })
 
     it("renames folder download target when extracted destination exists and overwrite=rename", async () => {
       resetMemFs()
-      enqueueExecResponse("DIR\n")
-      enqueueExecResponse("DIR\n")
+      memDirs.add("/remote/some-folder")
       enqueueExecResponse("ok\n")
       enqueueExecResponse("0\n")
       enqueueExecResponse("ok\n")
@@ -328,11 +327,10 @@ describe("Smart Transfer (upload/download auto-detect)", () => {
       assert.equal(result.overwriteStrategy, "rename")
     })
 
-    it("dispatches to downloadFile when test -d returns FILE", async () => {
+    it("dispatches to downloadFile when the remote stat identifies a file", async () => {
       const remoteFile = "/remote/regular-file.txt"
       resetMemFs()
       memFs.set(remoteFile, Buffer.from("regular file content"))
-      enqueueExecResponse("FILE\n")          // test -d → FILE (file)
 
       const localPath = join(tmpDir, "regular-file.txt")
       const result = await download(conn.getFinalClient(), remoteFile, localPath)

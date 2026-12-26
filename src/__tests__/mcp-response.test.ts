@@ -230,6 +230,19 @@ describe("MCP response envelopes", () => {
     assert.ok(guidance.some(g => g.includes("do not use shell/base64")))
   })
 
+  it("directs verification before retrying a transfer of unknown outcome", () => {
+    const guidance = guidanceForTransferResult("upload", {
+      success: false,
+      outcome: "unknown",
+      path: "/tmp/final",
+      error: "connection lost during publication",
+      size: 0,
+    })
+    assert.deepEqual(guidance, [
+      "Publication outcome is unknown. Inspect the destination, staging path, and backup if present before retrying.",
+    ])
+  })
+
   it("builds cwdState for explicit cwd", () => {
     assert.deepEqual(
       makeCwdState({ effectiveCwd: "/tmp", virtualCwd: "/repo", source: "explicit" }),

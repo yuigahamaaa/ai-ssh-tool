@@ -1,12 +1,4 @@
-/**
- * SchedulerService pumpQueue precompute-path tests
- *
- * The P1-7 refactor moved the running-task snapshot construction out of
- * the per-queued blocker check (O(queued × running) → O(queued + running)).
- * External behaviour must remain unchanged. These tests exercise the
- * multi-cost mix the precompute path was designed for, so we'd notice if
- * the optimisation silently changed the scheduling decisions.
- */
+/** SchedulerService capacity and queue-drain tests. */
 
 import { describe, it, beforeEach, afterEach } from "node:test"
 import assert from "node:assert/strict"
@@ -110,11 +102,7 @@ describe("SchedulerService pumpQueue cost mixing (P1-7)", () => {
     assert.ok((tiny.blockers ?? []).length > 0, "tiny must be blocked by the running exclusive")
   })
 
-  it("mixed-cost queue is drained in the correct order after the running tasks finish", () => {
-    // The instantRunner completes tasks synchronously inside `start`, so
-    // each schedule() actually returns a finished task. This is the
-    // strongest possible test that the pumpQueue's precompute + blocker
-    // path doesn't lose or double-emit tasks.
+  it("drains a mixed-cost burst without exceeding the host limit or losing tasks", async () => {
     const ids: string[] = []
     for (let i = 0; i < 8; i++) {
       const d = scheduler.schedule(
@@ -126,7 +114,78 @@ describe("SchedulerService pumpQueue cost mixing (P1-7)", () => {
       )
       if (d.taskId) ids.push(d.taskId)
     }
-    // Every task should have been started (no false blockers).
-    assert.equal(runner.started.length, 8)
+    assert.deepEqual(runner.started, ids.slice(0, 4))
+    assert.equal(scheduler.queueStatus().queued.length, 4)
+    await Promise.all(ids.map(id => scheduler.waitTask(id, 1000)))
+    assert.deepEqual(runner.started, ids)
+  })
+
+  it("counts bypass and run_anyway tiny tasks toward the same host limit", async () => {
+    const decisions = Array.from({ length: 8 }, (_, i) => scheduler.schedule(makeRequest({
+      command: `echo ${i}`, intent: "inspect", cost: "tiny",
+      scheduler: i % 2 === 0 ? "auto" : "bypass",
+      ifBusy: "run_anyway",
+    })))
+    assert.deepEqual(decisions.map(d => d.action), ["run_now", "run_now", "run_now", "run_now", "queued", "queued", "queued", "queued"])
+    assert.equal(scheduler.schedule(makeRequest({ host: makeHost("other-host") })).action, "run_now")
+    assert.equal(scheduler.schedule(makeRequest({ command: "echo full", ifBusy: "fail" })).action, "rejected")
+    await Promise.all(decisions.map(d => scheduler.waitTask(d.taskId!, 1000)))
+    assert.equal(new Set(runner.started).size, 9)
+  })
+
+  it("allows two large tasks in distinct workdirs while respecting workdir locks and the configured limit", async () => {
+    scheduler.dispose()
+    scheduler = new SchedulerService({
+      persistence: new PersistenceStore(tmpDir),
+      runner,
+      outputStore: new OutputStore(join(tmpDir, "outputs")),
+      eventLog: new EventLog(join(tmpDir, "events")),
+      maxLargeRunning: 2,
+    })
+    const launch = (cwd: string) => scheduler.schedule(makeRequest({
+      command: "npm install", intent: "install", cost: "large", cwd, ifBusy: "run_anyway", scheduler: "bypass",
+    }))
+    const a = launch("/a")
+    const conflicts = launch("/a")
+    const b = launch("/b")
+    const full = launch("/c")
+    assert.deepEqual([a.action, conflicts.action, b.action, full.action], ["run_now", "queued", "run_now", "queued"])
+    await Promise.all([a, conflicts, b, full].map(d => scheduler.waitTask(d.taskId!, 1000)))
+    assert.deepEqual(runner.started, [a.taskId, b.taskId, conflicts.taskId, full.taskId])
+  })
+
+  it("keeps the capacity slot and lock through reentrant stop and drains synchronous runners", () => {
+    scheduler.dispose()
+    let duringStop: ReturnType<SchedulerService["schedule"]> | undefined
+    let pendingId: string | undefined
+    const started: string[] = []
+    scheduler = new SchedulerService({
+      persistence: new PersistenceStore(tmpDir),
+      runner: {
+        start: async () => ({ code: 0, stdout: "", stderr: "" }),
+        startBackground(task, _onOutput, onClose) {
+          started.push(task.id)
+          if (!pendingId) {
+            pendingId = task.id
+            return { stop() {
+              duringStop = scheduler.schedule(makeRequest({ command: "echo reentrant", background: true }))
+              onClose(0)
+            } }
+          }
+          onClose(0)
+        },
+      },
+      outputStore: new OutputStore(join(tmpDir, "outputs")),
+      eventLog: new EventLog(join(tmpDir, "events")),
+      maxTotalRunning: 1,
+    })
+    const first = scheduler.schedule(makeRequest({ command: "echo held", background: true }))
+    const queued = scheduler.schedule(makeRequest({ command: "echo queued", background: true }))
+    assert.equal(queued.action, "queued")
+    assert.equal(scheduler.cancelTask(first.taskId!), true)
+    assert.equal(duringStop?.action, "queued")
+    assert.deepEqual(started, [first.taskId, queued.taskId, duringStop?.taskId])
+    assert.equal(scheduler.getTask(first.taskId!)?.status, "cancelled")
+    assert.equal(scheduler.queueStatus().running.length, 0)
   })
 })

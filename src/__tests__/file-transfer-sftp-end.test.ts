@@ -21,22 +21,31 @@ class FakeSftp extends EventEmitter {
     this.endCalls += 1
     if (this.endThrows) throw new Error("end failed")
   }
-  createReadStream(): Readable {
-    const r = new Readable({ read() {} })
-    process.nextTick(() => {
-      r.push(Buffer.from("hello world"))
-      r.push(null)
-    })
-    return r
+  files = new Map<string, Buffer>([["/remote/x", Buffer.from("hello world")]])
+  createReadStream(path: string): Readable {
+    return Readable.from([this.files.get(path)!])
   }
-  createWriteStream(): Writable {
+  createWriteStream(path: string): Writable {
     if (this.createWriteStreamThrows) throw new Error("create stream boom")
-    const w = new Writable({ write(_chunk, _enc, cb) { cb() } })
-    return w
+    const chunks: Buffer[] = []
+    const writable = new Writable({
+      write(chunk, _enc, cb) { chunks.push(chunk); cb() },
+      final: (cb) => { this.files.set(path, Buffer.concat(chunks)); cb() },
+    })
+    process.nextTick(() => writable.emit("open"))
+    return writable
   }
-  stat(_path: string, cb: any) {
-    cb(null, { size: 11, mode: 0o644 })
+  stat(path: string, cb: any) {
+    const data = this.files.get(path)
+    if (!data) return cb(Object.assign(new Error("No such file"), { code: 2 }))
+    cb(null, { size: data.length, mode: 0o100644 })
   }
+  rename(from: string, to: string, cb: any) {
+    this.files.set(to, this.files.get(from)!)
+    this.files.delete(from)
+    cb()
+  }
+  unlink(path: string, cb: any) { this.files.delete(path); cb() }
   fastGet(_remotePath: string, _localPath: string, _opts: any, cb: any) {
     // Unused by uploadFile path
     cb(new Error("not used"))
@@ -73,11 +82,8 @@ describe("file-transfer P2-1: sftp.end() always released", () => {
     )
   })
 
-  it("uploadFile (streaming) calls sftp.end() on success", async () => {
+  it("uploadFile calls sftp.end() on success", async () => {
     const sftp = new FakeSftp()
-    // We can't easily build a working streaming upload against the FakeSftp
-    // (pipeline would hang waiting for real source), so instead exercise the
-    // uploadFileDirect path: which also uses client.sftp and must call end().
     const localPath = join(testDir, "direct-success.txt")
     writeFileSync(localPath, "small content")
     const client = makeFakeClient(sftp)
@@ -86,7 +92,7 @@ describe("file-transfer P2-1: sftp.end() always released", () => {
     assert.ok(sftp.endCalls >= 1, "sftp.end() should have been called on success")
   })
 
-  it("uploadFileDirect sftp.end() tolerates end() throwing", async () => {
+  it("uploadFile sftp.end() tolerates end() throwing", async () => {
     const sftp = new FakeSftp()
     sftp.endThrows = true
     const localPath = join(testDir, "direct-throws.txt")
@@ -98,7 +104,7 @@ describe("file-transfer P2-1: sftp.end() always released", () => {
     assert.ok(sftp.endCalls >= 1)
   })
 
-  it("uploadFileDirect calls sftp.end() when createWriteStream throws synchronously", async () => {
+  it("uploadFile calls sftp.end() when createWriteStream throws synchronously", async () => {
     const sftp = new FakeSftp()
     sftp.createWriteStreamThrows = true
     const localPath = join(testDir, "direct-create-stream-throws.txt")

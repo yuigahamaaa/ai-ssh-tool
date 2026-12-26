@@ -719,6 +719,42 @@ describe("RemoteTools", () => {
 })
 
 describe("assertRemotePathAllowedWithSymlinkCheck", () => {
+  it("ends a late SFTP channel after the policy check is aborted", async () => {
+    const sftp = createMockSftp()
+    let open: Function | undefined
+    let closes = 0
+    sftp.end = () => { closes++ }
+    const controller = new AbortController()
+    const check = assertRemotePathAllowedWithSymlinkCheck(
+      { sftp: (callback: Function) => { open = callback } } as any,
+      "/tmp/x",
+      { blockedPaths: ["/etc/shadow"] },
+      controller.signal,
+    )
+    controller.abort(new Error("policy deadline"))
+    await assert.rejects(check, /policy deadline/)
+    open?.(null, sftp)
+    assert.equal(closes, 1)
+    assert.equal(sftp.realpath.mock.callCount(), 0)
+  })
+
+  it("ends an open SFTP channel if realpath does not finish before abort", async () => {
+    const sftp = createMockSftp()
+    const controller = new AbortController()
+    let started: () => void = () => {}
+    const pending = new Promise<void>(resolve => { started = resolve })
+    sftp.realpath = mock.fn(() => started())
+    let closes = 0
+    sftp.end = () => { closes++ }
+    const check = assertRemotePathAllowedWithSymlinkCheck(
+      createMockClient({ sftp }), "/tmp/x", { blockedPaths: ["/etc/shadow"] }, controller.signal,
+    )
+    await pending
+    controller.abort(new Error("policy deadline"))
+    await assert.rejects(check, /policy deadline/)
+    assert.equal(closes, 1)
+  })
+
   it("skips the symlink re-check when no policy is set", async () => {
     const sftp = createMockSftp()
     const client = createMockClient({ sftp })

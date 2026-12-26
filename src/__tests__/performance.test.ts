@@ -5,6 +5,8 @@ import { join } from "path"
 import { tmpdir } from "os"
 import ssh2 from "ssh2"
 import { SSHConnection } from "../connection.js"
+import { ExecTaskManager } from "../exec-task-manager.js"
+import { SchedulerService } from "../scheduler/scheduler-service.js"
 import { remoteExec } from "../remote-shell.js"
 import { uploadFile, downloadFile } from "../file-transfer.js"
 import type { SSHHostConfig } from "../types.js"
@@ -18,9 +20,11 @@ function createTestServer(): Promise<{
   server: InstanceType<typeof Server>
   port: number
   hostConfig: Omit<SSHHostConfig, "id">
+  files: Map<string, Buffer>
   cleanup: () => Promise<void>
 }> {
   return new Promise((resolve, reject) => {
+    const files = new Map<string, Buffer>()
     const server = new Server({ hostKeys: [hostKey.private] }, (client: any) => {
       client.on("authentication", (ctx: any) => {
         if (ctx.method === "password" && ctx.password === "testpass") ctx.accept()
@@ -40,15 +44,17 @@ function createTestServer(): Promise<{
           })
           session.on("sftp", (acceptSftp: any) => {
             const sftpStream = acceptSftp()
-            const handles = new Map<number, { path: string; data?: Buffer }>()
+            const handles = new Map<number, { path: string; data: Buffer; write: boolean }>()
             let nextHandle = 1
             sftpStream.on("OPEN", (reqId: any, path: any, flags: any) => {
               const h = nextHandle++
               if (flags & 0x02) {
-                handles.set(h, { path, data: Buffer.alloc(0) })
+                if (files.has(path) && (flags & 0x20)) return sftpStream.status(reqId, 4)
+                handles.set(h, { path, data: Buffer.alloc(0), write: true })
               } else {
-                sftpStream.status(reqId, 2)
-                return
+                const data = files.get(path)
+                if (!data) return sftpStream.status(reqId, 2)
+                handles.set(h, { path, data, write: false })
               }
               const buf = Buffer.alloc(4)
               buf.writeUInt32BE(h, 0)
@@ -67,17 +73,36 @@ function createTestServer(): Promise<{
               data.copy(entry.data, offset)
               sftpStream.status(reqId, 0)
             })
-            sftpStream.on("CLOSE", (reqId: any, handle: any) => {
+            const attrs = (reqId: number, data?: Buffer) => {
+              if (!data) return sftpStream.status(reqId, 2)
+              sftpStream.attrs(reqId, { mode: 0o100644, size: data.length, uid: 0, gid: 0, atime: 0, mtime: 0 })
+            }
+            sftpStream.on("READ", (reqId: number, handle: Buffer, offset: number, len: number) => {
+              const entry = handles.get(handle.readUInt32BE(0))
+              if (!entry) return sftpStream.status(reqId, 2)
+              if (offset >= entry.data.length) return sftpStream.status(reqId, 1)
+              sftpStream.data(reqId, entry.data.subarray(offset, offset + len))
+            })
+            sftpStream.on("FSTAT", (reqId: number, handle: Buffer) => attrs(reqId, handles.get(handle.readUInt32BE(0))?.data))
+            sftpStream.on("CLOSE", (reqId: number, handle: Buffer) => {
               const h = handle.readUInt32BE(0)
+              const entry = handles.get(h)
+              if (!entry) return sftpStream.status(reqId, 2)
+              if (entry.write) files.set(entry.path, entry.data)
               handles.delete(h)
               sftpStream.status(reqId, 0)
             })
-            sftpStream.on("RENAME", (reqId: any, _oldPath: any, _newPath: any) => {
+            sftpStream.on("RENAME", (reqId: number, from: string, to: string) => {
+              const data = files.get(from)
+              if (!data) return sftpStream.status(reqId, 2)
+              if (files.has(to)) return sftpStream.status(reqId, 4)
+              files.set(to, data)
+              files.delete(from)
               sftpStream.status(reqId, 0)
             })
-            sftpStream.on("STAT", (reqId: any) => {
-              sftpStream.status(reqId, 2)
-            })
+            sftpStream.on("STAT", (reqId: number, path: string) => attrs(reqId, files.get(path)))
+            sftpStream.on("LSTAT", (reqId: number, path: string) => attrs(reqId, files.get(path)))
+            sftpStream.on("REMOVE", (reqId: number, path: string) => sftpStream.status(reqId, files.delete(path) ? 0 : 2))
             sftpStream.on("REALPATH", (reqId: any, path: any) => {
               sftpStream.name(reqId, [{ filename: path, longname: "", attrs: {} as any }])
             })
@@ -91,6 +116,7 @@ function createTestServer(): Promise<{
       resolve({
         server,
         port: addr.port,
+        files,
         hostConfig: { name: "test", host: "127.0.0.1", port: addr.port, auth: { username: "testuser", password: "testpass" } },
         cleanup: () => new Promise<void>((res) => { server.close(() => setTimeout(res, 50)) }),
       })
@@ -182,6 +208,8 @@ describe("Performance Tests", () => {
       const result = await uploadFile(conn.getFinalClient(), filePath, "/tmp/perf-1k.bin")
       const duration = Date.now() - start
       assert.ok(result.success)
+      assert.equal(result.verification?.checksumMatched, true)
+      assert.deepEqual(srv.files.get("/tmp/perf-1k.bin"), Buffer.alloc(1024, 0xAB))
       assert.ok(duration < 500, `1KB upload took ${duration}ms, should be < 500ms`)
     })
 
@@ -195,6 +223,8 @@ describe("Performance Tests", () => {
       const result = await uploadFile(conn.getFinalClient(), filePath, "/tmp/perf-100k.bin")
       const duration = Date.now() - start
       assert.ok(result.success)
+      assert.equal(result.verification?.checksumMatched, true)
+      assert.deepEqual(srv.files.get("/tmp/perf-100k.bin"), Buffer.alloc(100 * 1024, 0xCD))
       assert.ok(duration < 1000, `100KB upload took ${duration}ms, should be < 1000ms`)
     })
 
@@ -208,6 +238,8 @@ describe("Performance Tests", () => {
       const result = await uploadFile(conn.getFinalClient(), filePath, "/tmp/perf-1m.bin")
       const duration = Date.now() - start
       assert.ok(result.success)
+      assert.equal(result.verification?.checksumMatched, true)
+      assert.deepEqual(srv.files.get("/tmp/perf-1m.bin"), Buffer.alloc(1024 * 1024, 0xEF))
       assert.ok(duration < 3000, `1MB upload took ${duration}ms, should be < 3000ms`)
     })
   })
@@ -240,11 +272,16 @@ describe("Performance Tests", () => {
     })
 
     it("100 concurrent execs do not crash", async () => {
-      const tasks = Array.from({ length: 100 }, (_, i) =>
-        remoteExec(conn.getFinalClient(), `echo bulk-${i}`, { timeout: 15000 }),
-      )
-      const results = await Promise.all(tasks)
-      assert.ok(results.every(r => r.code === 0), "All 100 execs should succeed")
+      const manager = new ExecTaskManager({ scheduler: new SchedulerService({ maxQueueSize: 100 }) })
+      try {
+        const tasks = Array.from({ length: 100 }, (_, i) =>
+          Promise.resolve().then(() => manager.start(conn.getFinalClient(), `echo bulk-${i}`, { timeout: 15000 }).promise),
+        )
+        const results = await Promise.allSettled(tasks)
+        assert.ok(results.every(r => r.status === "fulfilled" && r.value.code === 0), "All 100 execs should succeed")
+      } finally {
+        manager.dispose()
+      }
     })
   })
 

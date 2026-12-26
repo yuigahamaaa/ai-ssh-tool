@@ -46,6 +46,7 @@ export interface CancelTaskPayload {
 
 export interface TransferGuidancePayload {
   success: boolean
+  outcome?: "unknown"
   path: string
   finalPath?: string
   requestedPath?: string
@@ -165,6 +166,9 @@ export function guidanceForWaitResult(task: ScheduledTask, waitTimedOut: boolean
 }
 
 export function guidanceForTransferResult(direction: "upload" | "download", result: TransferGuidancePayload): string[] {
+  if (result.outcome === "unknown") {
+    return ["Publication outcome is unknown. Inspect the destination, staging path, and backup if present before retrying."]
+  }
   if (!result.success) {
     return [
       `${direction === "upload" ? "Upload" : "Download"} failed: ${result.error ?? "unknown error"}. Inspect the error and adjust paths/options first.`,

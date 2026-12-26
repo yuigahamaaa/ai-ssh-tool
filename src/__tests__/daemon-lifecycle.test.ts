@@ -135,6 +135,7 @@ describe("SSHDaemon", () => {
       const fakeConn = { isConnected: () => true, getFinalClient: () => fakeClient }
       ;(daemon as any).gateway.sessions = {
         getConnection: (sid: string) => (sid === "new-session" ? fakeConn : undefined),
+        acquireActivity: (sid: string) => sid === "new-session" ? () => {} : undefined,
       }
       // The sessionMap entry is keyed by CONFIG hash (which includes
       // credentials) while the task's hostId is the TARGET identity hash

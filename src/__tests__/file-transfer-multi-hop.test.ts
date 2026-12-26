@@ -133,10 +133,15 @@ function createTestServer(
               if (!data) { sftpStream.status(reqId, 2); return }
               memFs.set(newPath, data); memFs.delete(oldPath); sftpStream.status(reqId, 0)
             })
-            sftpStream.on("STAT", (reqId: any, path: any) => {
+            const statPath = (reqId: any, path: any) => {
               const data = memFs.get(path)
               if (data) sftpStream.attrs(reqId, { mode: 0o100644, size: data.length, uid: 0, gid: 0, atime: 0, mtime: 0 })
               else sftpStream.status(reqId, 2)
+            }
+            sftpStream.on("STAT", statPath)
+            sftpStream.on("LSTAT", statPath)
+            sftpStream.on("REMOVE", (reqId: any, path: string) => {
+              sftpStream.status(reqId, memFs.delete(path) ? 0 : 2)
             })
             sftpStream.on("REALPATH", (reqId: any, path: any) => {
               sftpStream.name(reqId, [{ filename: path, longname: "", attrs: {} as any }])
@@ -322,8 +327,8 @@ describe("Multi-hop File Transfer Tests", () => {
         "uploadFile should use client.sftp()"
       )
       assert.ok(
-        fileTransferSrc.includes("remoteExec("),
-        "uploadFile should use remoteExec for path checks (also works over tunnel)"
+        fileTransferSrc.includes("remoteState(sftp, path, deadline)"),
+        "uploadFile should use the tunneled SFTP channel for destination preflight"
       )
     })
   })

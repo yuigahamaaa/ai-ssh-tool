@@ -51,6 +51,7 @@ interface ActiveConnection {
 
 export class PortForwardManager {
   private forwards = new Map<string, ActiveLocalForward | ActiveRemoteForward>()
+  private activities = new Map<string, () => void>()
   private client: Client
   // Single dispatcher for "tcp connection" events — keyed by `${dstIP}:${dstPort}`.
   // Replaces the previous per-forward listener model which leaked listeners on
@@ -74,7 +75,7 @@ export class PortForwardManager {
     this.activeConnections.clear()
   }
 
-  constructor(client: Client) {
+  constructor(client: Client, private readonly acquireActivity?: () => (() => void) | undefined) {
     this.client = client
     // Subscribe to client disconnect events for self-healing. Guard with a
     // typeof check so mock clients without an `.on` method (e.g. in tests)
@@ -82,6 +83,23 @@ export class PortForwardManager {
     if (typeof (this.client as any).on === "function") {
       this.client.on("close", () => this.handleClientDisconnect())
       this.client.on("error", () => this.handleClientDisconnect())
+    }
+  }
+
+  private async startForward(start: () => Promise<PortForward>): Promise<PortForward> {
+    const release = this.acquireActivity?.()
+    if (this.acquireActivity && !release) throw new Error("SSH session is not connected")
+    try {
+      const forward = await start()
+      if (this.clientClosed) {
+        await this.stop(forward.id)
+        throw new Error("SSH client disconnected while creating forward")
+      }
+      if (release) this.activities.set(forward.id, release)
+      return forward
+    } catch (err) {
+      release?.()
+      throw err
     }
   }
 
@@ -172,6 +190,15 @@ export class PortForwardManager {
    * Listens on localBindAddr:localBindPort and tunnels to remoteDstAddr:remoteDstPort via SSH.
    */
   async localForward(
+    localBindAddr: string,
+    localBindPort: number,
+    remoteDstAddr: string,
+    remoteDstPort: number,
+  ): Promise<PortForward> {
+    return this.startForward(() => this.createLocalForward(localBindAddr, localBindPort, remoteDstAddr, remoteDstPort))
+  }
+
+  private async createLocalForward(
     localBindAddr: string,
     localBindPort: number,
     remoteDstAddr: string,
@@ -270,6 +297,15 @@ export class PortForwardManager {
     localDstAddr: string,
     localDstPort: number,
   ): Promise<PortForward> {
+    return this.startForward(() => this.createRemoteForward(remoteBindAddr, remoteBindPort, localDstAddr, localDstPort))
+  }
+
+  private async createRemoteForward(
+    remoteBindAddr: string,
+    remoteBindPort: number,
+    localDstAddr: string,
+    localDstPort: number,
+  ): Promise<PortForward> {
     if (this.clientClosed) {
       throw new Error("SSH client is disconnected, cannot create forward. Please reconnect first.")
     }
@@ -335,14 +371,26 @@ export class PortForwardManager {
         // unforwardIn will throw if the underlying SSH client is already dead
         // (e.g. after handleClientDisconnect fired). Guard it so stopAll() can
         // complete cleanup without bubbling the error up.
-        try {
-          this.client.unforwardIn(entry.forward.bindAddr, entry.forward.bindPort, () => {})
-        } catch (e) {
-          log("portforward", `[${id}] unforwardIn failed (client likely disconnected): ${(e as Error).message}`)
-        }
         if (remoteEntry.routeKey) {
           this.remoteRoutes.delete(remoteEntry.routeKey)
           this.unbindTcpConnection()
+        }
+        if (!this.clientClosed) {
+          await new Promise<void>(resolve => {
+            const finish = (error?: Error) => {
+              clearTimeout(timer)
+              this.client.off("close", finish)
+              if (error) log("portforward", `[${id}] unforwardIn failed: ${error.message}`)
+              resolve()
+            }
+            const timer = setTimeout(() => finish(new Error("confirmation timed out")), 30_000)
+            this.client.once("close", finish)
+            try {
+              this.client.unforwardIn(entry.forward.bindAddr, entry.forward.bindPort, finish)
+            } catch (err) {
+              finish(err as Error)
+            }
+          })
         }
       }
 
@@ -352,6 +400,8 @@ export class PortForwardManager {
       return true
     } finally {
       this.stoppingIds.delete(id)
+      this.activities.get(id)?.()
+      this.activities.delete(id)
     }
   }
 

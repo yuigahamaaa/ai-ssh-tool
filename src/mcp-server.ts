@@ -17,6 +17,7 @@
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
+import type { Client } from "ssh2"
 import { z } from "zod"
 import { lstatSync, readFileSync } from "fs"
 import { resolve } from "path"
@@ -31,7 +32,9 @@ import { checkDeps } from "./check-deps.js"
 import type { SSHProfile, SSHHostConfig, SSHHostKeyOptions, SecurityPolicy } from "./types.js"
 import { DaemonClient } from "./daemon-client.js"
 import type { AgentIdentity, CwdSource, HostIdentity, TaskIntent, TaskCost, TaskUrgency, ScheduleDecision, ScheduledTask } from "./scheduler/types.js"
-import { createMcpScheduleRequest, profileToLegacyConfigJson, targetIdentityHash } from "./mcp-scheduler-contract.js"
+import { createMcpScheduleRequest } from "./mcp-scheduler-contract.js"
+import { createHostIdentity, profileToLegacyConfigJson, targetIdentityHash } from "./scheduler/connection-contract.js"
+import { TransferDeadline, TransferOutcomeUnknownError } from "./transfer-publication.js"
 import {
   guidanceForTaskStatus,
   guidanceForTransferResult,
@@ -438,7 +441,7 @@ async function main() {
       if (!connection) throw new Error("Failed to establish SSH connection")
       const client = connection.getFinalClient()
 
-      const forwardManager = new PortForwardManager(client)
+      const forwardManager = new PortForwardManager(client, () => gw.sessions.acquireActivity(session.id))
       log("mcp", `Connected to ${targetHost.host} (profile: ${currentProfile.name})`)
 
       const entry = { cacheKey, client, forwardManager, sessionId: session.id, hostId: connection.getHostId() }
@@ -453,6 +456,26 @@ async function main() {
     })
     pendingConnections.set(cacheKey, connectPromise)
     return connectPromise
+  }
+
+  async function useClient<T>(entry: ClientCacheEntry, fn: (entry: ClientCacheEntry) => Promise<T>): Promise<T> {
+    const release = gw.sessions.acquireActivity(entry.sessionId)
+    if (!release) throw new Error(`Session ${entry.sessionId} is not connected`)
+    try {
+      return await fn(entry)
+    } finally {
+      release()
+    }
+  }
+
+  async function transferTimeout(client: Client, path: string, timeout?: number): Promise<number | undefined> {
+    if (timeout === undefined) {
+      await assertRemotePathAllowedWithSymlinkCheck(client, path, policy ?? undefined)
+      return undefined
+    }
+    const deadline = new TransferDeadline(timeout)
+    await deadline.run("SFTP path policy check", signal => assertRemotePathAllowedWithSymlinkCheck(client, path, policy ?? undefined, signal))
+    return deadline.remaining("File transfer")
   }
 
   // A delayed failure from an old operation must not evict its replacement.
@@ -491,9 +514,10 @@ async function main() {
     for (let attempt = 0; attempt < 2; attempt++) {
       const entry = await getClientForProfile(profileName, profileJson, profileFile)
       try {
-        return await fn(entry.client, entry.hostId)
+        return await useClient(entry, ({ client, hostId }) => fn(client, hostId))
       } catch (err: unknown) {
         lastError = err
+        if (err instanceof TransferOutcomeUnknownError) throw err
         if (isConnectionError(err)) {
           await evictClientCache(entry)
           if (replay === "never") {
@@ -526,7 +550,11 @@ async function main() {
         const detail = (err.stack ?? err.message).split("\n").slice(0, 4).join("\n")
         log("mcp", `Tool ${name} threw: ${err.message}\n${detail}`)
         const taskId = "taskId" in err && typeof err.taskId === "string" ? err.taskId : undefined
-        const error = taskId
+        const error = err instanceof TransferOutcomeUnknownError
+          ? { ...mcpErrorEnvelope("transfer_result", err.message, [
+              "Publication outcome is unknown. Inspect the destination, staging path, and backup if present before retrying.",
+            ]), data: { outcome: "unknown" } }
+          : taskId
           ? { ...mcpErrorEnvelope("error", err.message, ["Do not rerun. Check this taskId with ssh_exec_status."]),
               data: { taskId, status: "unknown" } }
           : mcpErrorEnvelope("error", err.message, [`${name} failed. Check the outcome before retrying.`])
@@ -825,7 +853,7 @@ async function main() {
       execution_mode: z.enum(["exec", "schedule", "background"]).optional().describe("Override the saved execution mode for this run"),
       reason: z.string().optional().describe("Why you are running this saved command"),
       urgency: z.enum(["low", "normal", "high", "urgent"]).optional().describe("Urgency"),
-      if_busy: z.enum(["run_anyway", "wait", "queue", "fail"]).optional().describe("When host is busy"),
+      if_busy: z.enum(["run_anyway", "wait", "queue", "fail"]).optional().describe("When host is busy. run_anyway still queues at capacity or on lock conflict."),
       force: z.boolean().optional().describe("Force risky commands"),
       timeout: z.number().optional().describe("Timeout in ms"),
       profile_name: z.string().optional().describe("Profile name"),
@@ -887,12 +915,12 @@ async function main() {
       command: z.string().describe("Shell command to execute"),
       cwd: z.string().optional().describe("Working directory"),
       timeout: z.number().optional().describe("Execution timeout (ms)"),
-      scheduler: z.enum(["auto", "bypass"]).optional().describe("auto by default. bypass skips queueing."),
+      scheduler: z.enum(["auto", "bypass"]).optional().describe("auto by default. Both modes respect host capacity and locks."),
       reason: z.string().optional().describe("Why you are running this command (for other AI agents to see)"),
 	      intent: z.enum(["inspect", "search", "test", "build", "install", "server", "deploy", "migration", "cleanup", "custom"]).optional().describe("Command intent"),
 	      cost: z.enum(["tiny", "small", "medium", "large", "exclusive"]).optional().describe("Estimated cost"),
       urgency: z.enum(["low", "normal", "high", "urgent"]).optional().describe("Urgency level"),
-      if_busy: z.enum(["run_anyway", "wait", "queue", "fail"]).optional().describe("Use run_anyway only for independent tasks."),
+      if_busy: z.enum(["run_anyway", "wait", "queue", "fail"]).optional().describe("run_anyway still queues at capacity or on lock conflict."),
       force: z.boolean().optional().describe("Force execution of risky commands"),
       profile_name: z.string().optional().describe("Profile name or alias"),
       profile_json: z.string().optional().describe("Inline profile JSON"),
@@ -1103,7 +1131,7 @@ async function main() {
       assertPathAllowed(remote_path)
       if (!skip_symlinks) assertLocalPathSafeForTransfer(local_path, "upload")
       const result = await withReconnect(profile_name, profile_json, profile_file, async (client, sessionKey) => {
-        await assertRemotePathAllowedWithSymlinkCheck(client, remote_path, policy ?? undefined)
+        const remaining = await transferTimeout(client, remote_path, timeout)
         return upload(client, local_path, remote_path, {
           compressionLevel: compression_level,
           overwrite: overwrite as any,
@@ -1112,7 +1140,7 @@ async function main() {
           encoding: encoding as any,
           sourceEncoding: source_encoding as any,
           sessionKey,
-          timeout,
+          timeout: remaining,
         })
       }, "never")
       return {
@@ -1145,7 +1173,7 @@ async function main() {
       assertPathAllowed(remote_path)
       assertLocalPathSafeForTransfer(local_path, "download")
       const result = await withReconnect(profile_name, profile_json, profile_file, async (client, sessionKey) => {
-        await assertRemotePathAllowedWithSymlinkCheck(client, remote_path, policy ?? undefined)
+        const remaining = await transferTimeout(client, remote_path, timeout)
         return download(client, remote_path, local_path, {
           compressionLevel: compression_level,
           overwrite: overwrite as any,
@@ -1154,7 +1182,7 @@ async function main() {
           encoding: encoding as any,
           sourceEncoding: source_encoding as any,
           sessionKey,
-          timeout,
+          timeout: remaining,
         })
       }, "never")
       return {
@@ -1345,8 +1373,8 @@ async function main() {
       profile_file: z.string().optional().describe("Local profile JSON path"),
     },
     wrapTool("ssh_local_forward", async ({ local_port, remote_host, remote_port, local_addr, profile_name, profile_json, profile_file }) => {
-      const { forwardManager } = await getClientForProfile(profile_name, profile_json, profile_file)
-	      const forward = await forwardManager.localForward(local_addr ?? "127.0.0.1", local_port, remote_host, remote_port)
+      const entry = await getClientForProfile(profile_name, profile_json, profile_file)
+      const forward = await useClient(entry, ({ forwardManager }) => forwardManager.localForward(local_addr ?? "127.0.0.1", local_port, remote_host, remote_port))
 	      return { content: [{ type: "text" as const, text: jsonText(mcpEnvelope("forward_result", forward)) }] }
     },
   ))
@@ -1364,8 +1392,8 @@ async function main() {
       profile_file: z.string().optional().describe("Local profile JSON path"),
     },
     wrapTool("ssh_remote_forward", async ({ remote_port, local_host, local_port, remote_addr, profile_name, profile_json, profile_file }) => {
-      const { forwardManager } = await getClientForProfile(profile_name, profile_json, profile_file)
-	      const forward = await forwardManager.remoteForward(remote_addr ?? "127.0.0.1", remote_port, local_host, local_port)
+      const entry = await getClientForProfile(profile_name, profile_json, profile_file)
+      const forward = await useClient(entry, ({ forwardManager }) => forwardManager.remoteForward(remote_addr ?? "127.0.0.1", remote_port, local_host, local_port))
 	      return { content: [{ type: "text" as const, text: jsonText(mcpEnvelope("forward_result", forward)) }] }
     },
   ))
@@ -1380,8 +1408,8 @@ async function main() {
       profile_file: z.string().optional().describe("Local profile JSON path"),
     },
     wrapTool("ssh_stop_forward", async ({ forward_id, profile_name, profile_json, profile_file }) => {
-      const { forwardManager } = await getClientForProfile(profile_name, profile_json, profile_file)
-      const stopped = await forwardManager.stop(forward_id)
+      const entry = await getClientForProfile(profile_name, profile_json, profile_file)
+      const stopped = await useClient(entry, ({ forwardManager }) => forwardManager.stop(forward_id))
 	      return { content: [{ type: "text" as const, text: jsonText(mcpEnvelope("forward_result", { forwardId: forward_id, stopped })) }] }
     },
   ))
@@ -1395,8 +1423,8 @@ async function main() {
       profile_file: z.string().optional().describe("Local profile JSON path"),
     },
     wrapTool("ssh_list_forwards", async ({ profile_name, profile_json, profile_file }) => {
-      const { forwardManager } = await getClientForProfile(profile_name, profile_json, profile_file)
-      const forwards = forwardManager.list()
+      const entry = await getClientForProfile(profile_name, profile_json, profile_file)
+      const forwards = await useClient(entry, async ({ forwardManager }) => forwardManager.list())
 	      return { content: [{ type: "text" as const, text: jsonText(mcpEnvelope("forward_result", { forwards })) }] }
     },
   ))
@@ -1552,14 +1580,7 @@ async function main() {
       const { sessionId } = connectResp.data as any
       const agentIdentity: AgentIdentity = { id: MCP_AGENT_ID, name: "mcp-server", clientType: "mcp" }
       const target = profile.chain[profile.chain.length - 1]
-      const targetKey = targetIdentityHash({ host: target.host, port: target.port, username: target.auth.username })
-      const hostIdentity: HostIdentity = {
-        id: targetKey,
-        profileKey: targetKey,
-        targetHost: target.host,
-        targetUser: target.auth.username,
-        displayName: profile.name,
-      }
+      const hostIdentity = createHostIdentity({ host: target.host, port: target.port, username: target.auth.username }, profile.name)
       const resp = await daemonClient.setCwd(agentIdentity, hostIdentity, path, sessionId)
       if (!resp.ok) {
         return { content: [{ type: "text" as const, text: jsonText(mcpErrorEnvelope("cwd_result", (resp as any).error)) }] }
@@ -1636,7 +1657,7 @@ async function main() {
 	      intent: z.enum(["inspect", "search", "test", "build", "install", "server", "deploy", "migration", "cleanup", "custom"]).optional().describe("Command intent"),
 	      cost: z.enum(["tiny", "small", "medium", "large", "exclusive"]).optional().describe("Estimated cost"),
       urgency: z.enum(["low", "normal", "high", "urgent"]).optional().describe("Urgency"),
-      if_busy: z.enum(["run_anyway", "wait", "queue", "fail"]).optional().describe("Use run_anyway only for independent tasks."),
+      if_busy: z.enum(["run_anyway", "wait", "queue", "fail"]).optional().describe("run_anyway still queues at capacity or on lock conflict."),
       force: z.boolean().optional().describe("Force risky commands"),
       timeout: z.number().optional().describe("Timeout in ms"),
       profile_name: z.string().optional().describe("Profile name"),
@@ -1757,20 +1778,17 @@ async function main() {
   await server.connect(transport)
   log("mcp", "MCP server started on stdio")
 
-  // Idle sweeper: daemon 有 sweepIdle 定期清理空闲 session，MCP 端原本没有。
-  // 后果是：session 因网络问题死了但 getClientForProfile 没被再次调用（用户
-  // 切到别的 profile）时，死 session 永远留在 gw.sessions 里累积，最终撑爆
-  // maxSessions 导致新连接被拒。这里每 60s 扫一次，清理已断开的死 session
-  // 及其对应的 forwardManager（释放本地端口）。
+  // Direct MCP connections use the same activity rules as daemon connections.
   const sweepTimer = setInterval(async () => {
     try {
+      const now = Date.now()
       const sessions = gw.listSessions()
       for (const s of sessions) {
-        if (s.status === "disconnected" || s.status === "error" || s.status === "closed") {
-          const cached = [...clientCache.values()].find(entry => entry.sessionId === s.id)
-          if (cached) await evictClientCache(cached)
+        if (s.status === "disconnected" || s.status === "error" || gw.sessions.claimIdle(s.id, now, 10 * 60_000)) {
+          const entries = [...clientCache.values()].filter(entry => entry.sessionId === s.id)
+          if (entries.length) await Promise.all(entries.map(evictClientCache))
           else { try { await gw.disconnect(s.id) } catch { /* best effort */ } }
-          log("mcp", `Idle sweeper cleaned up disconnected session ${s.id.slice(0, 8)} (status: ${s.status})`)
+          log("mcp", `Sweeper cleaned up session ${s.id.slice(0, 8)} (previous status: ${s.status})`)
         }
       }
     } catch (err: any) {

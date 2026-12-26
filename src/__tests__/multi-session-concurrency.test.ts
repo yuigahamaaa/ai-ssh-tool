@@ -80,7 +80,7 @@ describe("Multi-Session Concurrency Tests", () => {
     it("10 agents schedule tiny tasks on same host, all run concurrently", () => {
       const persistence = new PersistenceStore(join(tmpDir, "p1"))
       const runner = new MultiRunner()
-      const s = trackScheduler(new SchedulerService({ persistence, runner, outputStore: new OutputStore(join(tmpDir, "o1")), eventLog: new EventLog(join(tmpDir, "events-o1")) }))
+      const s = trackScheduler(new SchedulerService({ persistence, runner, outputStore: new OutputStore(join(tmpDir, "o1")), eventLog: new EventLog(join(tmpDir, "events-o1")), maxTotalRunning: 10 }))
 
       const decisions: { action: string; taskId?: string }[] = []
       for (let i = 0; i < 10; i++) {
@@ -494,43 +494,45 @@ describe("Multi-Session Concurrency Tests", () => {
     it("output from different agents' tasks are isolated", async () => {
       const persistence = new PersistenceStore(join(tmpDir, "oi1"))
       const runner = new MultiRunner()
-      const s = trackScheduler(new SchedulerService({ persistence, runner, outputStore: new OutputStore(join(tmpDir, "oio1")), eventLog: new EventLog(join(tmpDir, "events-oio1")) }))
+      const s = trackScheduler(new SchedulerService({ persistence, runner, outputStore: new OutputStore(join(tmpDir, "oio1")), eventLog: new EventLog(join(tmpDir, "events-oio1")), maxTotalRunning: 5 }))
 
       const tasks: { taskId: string; agentId: string }[] = []
       for (let i = 0; i < 5; i++) {
         const d = s.schedule(makeRequest(`agent-${i}`, "host-1", { command: `echo agent-${i}-output` }))
+        assert.equal(d.action, "run_now")
         tasks.push({ taskId: d.taskId!, agentId: `agent-${i}` })
       }
 
       for (const t of tasks) {
         runner.finish(t.taskId, { code: 0, stdout: `output from ${t.agentId}\n`, stderr: "" })
       }
-      await new Promise(r => setTimeout(r, 20))
+      await Promise.all(tasks.map(t => s.waitTask(t.taskId)))
 
       for (const t of tasks) {
         const output = s.getTaskOutput(t.taskId)
-        assert.ok(output.stdout.includes(t.agentId), `Output for ${t.agentId} should be isolated`)
+        assert.equal(output.stdout, `output from ${t.agentId}\n`)
       }
     })
 
     it("concurrent getTaskOutput calls on different tasks do not interfere", async () => {
       const persistence = new PersistenceStore(join(tmpDir, "oi2"))
       const runner = new MultiRunner()
-      const s = trackScheduler(new SchedulerService({ persistence, runner, outputStore: new OutputStore(join(tmpDir, "oio2")), eventLog: new EventLog(join(tmpDir, "events-oio2")) }))
+      const s = trackScheduler(new SchedulerService({ persistence, runner, outputStore: new OutputStore(join(tmpDir, "oio2")), eventLog: new EventLog(join(tmpDir, "events-oio2")), maxTotalRunning: 10 }))
 
       const ids: string[] = []
       for (let i = 0; i < 10; i++) {
         const d = s.schedule(makeRequest(`agent-${i}`, "host-1"))
+        assert.equal(d.action, "run_now")
         ids.push(d.taskId!)
       }
       for (let i = 0; i < 10; i++) {
         runner.finish(ids[i], { code: 0, stdout: `result-${i}\n`, stderr: "" })
       }
-      await new Promise(r => setTimeout(r, 20))
+      await Promise.all(ids.map(id => s.waitTask(id)))
 
       const outputs = ids.map(id => s.getTaskOutput(id))
       for (let i = 0; i < 10; i++) {
-        assert.ok(outputs[i].stdout.includes(`result-${i}`))
+        assert.equal(outputs[i].stdout, `result-${i}\n`)
       }
     })
   })

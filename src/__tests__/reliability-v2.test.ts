@@ -311,6 +311,8 @@ test("both CLI dispatch paths submit without waiting and preserve synchronous ex
 test("default foreground runner supports pre-PID cancellation and records real deadlines", async () => {
   const { dir } = fixture()
   const daemon = new SSHDaemon({ pipePath: join(dir, "timeout.sock") })
+  let released = 0
+  ;(daemon as any).acquireSessionActivity = () => () => { released++ }
   let onChannel: ((err: unknown, channel: EventEmitter) => void) | undefined
   ;(daemon as any).resolveTaskConnection = () => ({
     getFinalClient: () => ({
@@ -329,12 +331,14 @@ test("default foreground runner supports pre-PID cancellation and records real d
     onChannel!(null, channel)
     assert.equal(closed, 1)
     assert.equal((await scheduler.waitTask("before-pid")).status, "cancelled")
+    assert.equal(released, 1)
 
     scheduler.schedule(request("real-deadline", { timeoutMs: 35 }))
     onChannel!(null, channel)
     const timedOut = await scheduler.waitTask("real-deadline", 1000)
     assert.equal(timedOut.status, "timeout")
     assert.equal(timedOut.exitCode, 124)
+    assert.equal(released, 2)
     assert.equal(closed, 2, "timeout closes the channel even if it reports a synchronous exit")
   } finally {
     await daemon.stop()
