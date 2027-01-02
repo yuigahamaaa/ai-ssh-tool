@@ -235,6 +235,9 @@ export class ExecTaskManager {
       /** Explicit host name. Preferred over the ssh2-reflection fallback
        *  in getHostIdentifier. New callers should always pass this. */
       host?: string
+      /** Remote target hostname bound by the daemon connection. Defaults to
+       *  the scheduler host id when no binding is available. */
+      hostname?: string
       /** 远端方言缓存键（user@host:port），用于选择远端 shell 方言。 */
       sessionKey?: string
       ifBusy?: "fail"
@@ -245,9 +248,11 @@ export class ExecTaskManager {
     const id = randomUUID().slice(0, 12)
     const taskType = options?.type ?? "exec"
 
-    // Explicit host from caller takes priority; only fall back to the
-    // (ssh2-internals) reflection if the caller didn't supply one.
-    const hostname = options?.host ?? getHostIdentifier(client)
+    // Explicit host id from caller takes priority; only fall back to the
+    // (ssh2-internals) reflection if the caller didn't supply one. The
+    // display/filter hostname is the bound remote target host when known.
+    const hostId = options?.host ?? getHostIdentifier(client)
+    const hostname = options?.hostname ?? hostId
     const stdoutChunks: Buffer[] = []
     const stderrChunks: Buffer[] = []
     let stdoutTruncated = false
@@ -424,7 +429,7 @@ export class ExecTaskManager {
       const decision = this.scheduler.runWithRunner({
         id,
         agent: { id: "exec-task-manager", name: "exec-task-manager", clientType: "internal" },
-        host: { id: hostname, profileKey: options?.profileKey ?? "", targetHost: hostname, targetUser: "", displayName: hostname },
+        host: { id: hostId, profileKey: options?.profileKey ?? "", targetHost: hostname, targetUser: "", displayName: hostname },
         sessionId: options?.sessionId ?? id,
         command,
         ...(options?.cwd ? { cwd: options.cwd } : {}),
@@ -683,7 +688,7 @@ export class ExecTaskManager {
       startedAt: st.startedAt ?? st.updatedAt,
       finishedAt: st.finishedAt ?? null,
       pid: st.pid ?? null,
-      hostname: st.hostId,
+      hostname: st.hostname ?? st.hostId,
       createdAt: st.updatedAt,
       updatedAt: st.updatedAt,
       profileKey: undefined,

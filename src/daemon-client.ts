@@ -32,6 +32,9 @@ export class DaemonClient {
    */
   private connectingReject: ((err: Error) => void) | null = null
   private ensuring: Promise<void> | null = null
+  /** Last daemon identity/path observed by a successful ping; used to bind shutdown. */
+  private lastInstanceId: string | undefined
+  private lastInstancePath: string | undefined
 
   constructor(pipePath?: string | string[]) {
     this.pipePathCandidates = Array.isArray(pipePath)
@@ -133,8 +136,11 @@ export class DaemonClient {
     return this.ipc !== null && this.socket !== null && !this.socket.destroyed
   }
 
-  async send(req: IPCRequest, timeoutMs?: number): Promise<IPCResponse> {
-    if (!this.isConnected()) await this.connect()
+  async send(req: IPCRequest, timeoutMs?: number, allowReconnect = true): Promise<IPCResponse> {
+    if (!this.isConnected()) {
+      if (!allowReconnect) throw new Error("Daemon connection is not available and reconnect is disabled")
+      await this.connect()
+    }
     log("client", `Sending IPC: ${req.action}`, { id: req.id.slice(0, 8) })
     try {
       const resp = await this.ipc!.send(req, timeoutMs)
@@ -194,7 +200,15 @@ export class DaemonClient {
   }
 
   async ping(): Promise<IPCResponse> {
-    return this.send(createRequest("ping"))
+    const resp = await this.send(createRequest("ping"))
+    if (resp.ok) {
+      const id = (resp.data as any)?.instanceId
+      if (typeof id === "string" && id.length > 0) {
+        this.lastInstanceId = id
+        this.lastInstancePath = this.pipePath
+      }
+    }
+    return resp
   }
 
   async connectHost(configPath: string): Promise<IPCResponse> {
@@ -218,15 +232,215 @@ export class DaemonClient {
     return this.send(createRequest("disconnect", { sessionId }))
   }
 
-  async shutdown(): Promise<IPCResponse> {
-    try {
-      const resp = await this.send(createRequest("shutdown"))
-      this.disconnect()
-      return resp
-    } catch {
-      this.disconnect()
-      return { id: "", ok: true, data: { message: "daemon stopped" } }
+  /**
+   * Stop the daemon and verify that the *same* daemon instance exited.
+   * Returns ok=false when the outcome cannot be confirmed within the timeout;
+   * never stops a replacement instance that took over the socket.
+   */
+  async shutdown(opts?: { timeoutMs?: number }): Promise<IPCResponse> {
+    const timeoutMs = opts?.timeoutMs ?? 5000
+    const deadline = Date.now() + timeoutMs
+    const priorInstanceId = this.lastInstanceId
+    const priorPath = this.lastInstancePath
+    let instanceId: string | undefined
+    let boundPath: string | undefined
+    let bindError: string | undefined
+    let skipSend = false
+
+    if (!this.isConnected() && priorInstanceId && priorPath) {
+      // The original transport is gone. Do not auto-reconnect/send on a
+      // candidate or replacement connection; only verify the original path.
+      instanceId = priorInstanceId
+      boundPath = priorPath
+      skipSend = true
+      bindError = "original transport is no longer connected; refusing to reconnect for shutdown"
+    } else {
+      try {
+        await this.connect()
+        const pingBudget = Math.max(1, Math.min(1000, deadline - Date.now()))
+        const ping = await this.send(createRequest("ping"), pingBudget, false)
+        const observedId = ping.ok && typeof (ping.data as any)?.instanceId === "string"
+          ? (ping.data as any).instanceId as string
+          : undefined
+        if (observedId) {
+          if (priorInstanceId && (observedId !== priorInstanceId || (priorPath && this.pipePath !== priorPath))) {
+            // Connected to a replacement/candidate instead of the observed
+            // instance: never send shutdown on this transport.
+            instanceId = priorInstanceId
+            boundPath = priorPath ?? this.pipePath
+            skipSend = true
+            bindError = `connection now belongs to ${observedId}${priorPath ? ` at ${this.pipePath}` : ""}, expected ${priorInstanceId}`
+          } else {
+            instanceId = observedId
+            boundPath = this.pipePath
+          }
+        } else if (ping.ok) {
+          bindError = "daemon ping did not return an instanceId"
+        } else {
+          bindError = ping.error
+        }
+      } catch (err) {
+        bindError = err instanceof Error ? err.message : String(err)
+        if (priorInstanceId && priorPath) {
+          instanceId = priorInstanceId
+          boundPath = priorPath
+          skipSend = true
+        }
+      }
     }
+    if (!instanceId || !boundPath) {
+      this.disconnect()
+      return {
+        id: "",
+        ok: false,
+        error: `SHUTDOWN_UNKNOWN: could not bind shutdown to a live daemon instance (${bindError ?? "no daemon instance confirmed"})`,
+      }
+    }
+    let accepted = false
+    let requestError: string | undefined
+    if (skipSend) {
+      this.disconnect()
+      requestError = bindError ?? "refusing to send shutdown on a replacement connection"
+    } else {
+      const requestBudget = deadline - Date.now()
+      if (requestBudget <= 0) {
+        requestError = "shutdown deadline exhausted before sending request"
+      } else {
+        try {
+          // Reuse only the transport that answered the binding ping. send(...,
+          // false) refuses to auto-reconnect to another path/instance.
+          const resp = await this.send(
+            createRequest("shutdown", { expectedInstanceId: instanceId }),
+            Math.max(1, Math.min(3000, requestBudget)),
+            false,
+          )
+          if (resp.ok) {
+            accepted = true
+            const data = resp.data as { instanceId?: unknown; accepted?: unknown }
+            if (typeof data?.instanceId === "string" && data.instanceId !== instanceId) {
+              accepted = false
+              requestError = `DAEMON_INSTANCE_MISMATCH: shutdown answered by ${data.instanceId}, expected ${instanceId}`
+            }
+          } else {
+            requestError = resp.error
+          }
+        } catch (err) {
+          requestError = err instanceof Error ? err.message : String(err)
+        }
+      }
+      this.disconnect()
+    }
+    let lastPingInstanceId: string | undefined
+    let lastError: string | undefined
+    while (Date.now() < deadline) {
+      const probeBudget = deadline - Date.now()
+      if (probeBudget <= 0) break
+      // Probe only the original bound path; never walk fallback candidates.
+      const probe = await this.probeInstanceAt(boundPath, Math.min(500, probeBudget))
+      if (probe.kind === "absent") {
+        return {
+          id: "",
+          ok: true,
+          data: {
+            status: "stopped",
+            accepted,
+            stopped: true,
+            instanceId,
+            ...(requestError ? { requestError } : {}),
+            message: "Daemon stopped.",
+          },
+        }
+      }
+      if (probe.kind === "alive") {
+        lastPingInstanceId = probe.instanceId
+        if (instanceId && probe.instanceId && probe.instanceId !== instanceId) {
+          // The original instance exited and a replacement owns the socket.
+          // Never send shutdown to the replacement.
+          return {
+            id: "",
+            ok: true,
+            data: {
+              status: "stopped",
+              accepted,
+              stopped: true,
+              instanceId,
+              replacementInstanceId: probe.instanceId,
+              ...(requestError ? { requestError } : {}),
+              message: "Original daemon stopped; a different daemon instance is now running.",
+            },
+          }
+        }
+        if (!instanceId && probe.instanceId) {
+          lastError = `could not bind shutdown to a known daemon instance (observed ${probe.instanceId})`
+        }
+      } else {
+        lastError = probe.error
+      }
+      const pause = deadline - Date.now()
+      if (pause > 0) await sleep(Math.min(100, pause))
+    }
+    this.disconnect()
+    const suffix = lastPingInstanceId ? `; instance ${lastPingInstanceId} still responds` : lastError ? `; ${lastError}` : ""
+    const acceptance = accepted ? "shutdown request accepted" : "shutdown request was not accepted"
+    return {
+      id: "",
+      ok: false,
+      error: `SHUTDOWN_UNKNOWN: daemon shutdown could not be confirmed within ${timeoutMs}ms (${acceptance}${requestError ? `; ${requestError}` : ""})${suffix}`,
+    }
+  }
+
+  private async probeInstanceAt(
+    path: string,
+    timeoutMs: number,
+  ): Promise<{ kind: "absent" } | { kind: "alive"; instanceId?: string } | { kind: "unknown"; error: string }> {
+    return new Promise((resolveProbe) => {
+      const startedAt = Date.now()
+      let settled = false
+      const socket = connect(path)
+      const finish = (result: { kind: "absent" } | { kind: "alive"; instanceId?: string } | { kind: "unknown"; error: string }) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        try { socket.removeAllListeners() } catch {}
+        try { socket.destroy() } catch {}
+        resolveProbe(result)
+      }
+      const timer = setTimeout(() => {
+        finish({ kind: "unknown", error: "probe timed out" })
+      }, Math.max(1, timeoutMs))
+      timer.unref?.()
+      socket.once("error", (err: NodeJS.ErrnoException) => {
+        const message = err?.message ?? String(err)
+        if (err?.code === "ENOENT" || err?.code === "ECONNREFUSED" || /ENOENT|ECONNREFUSED/.test(message)) {
+          finish({ kind: "absent" })
+        } else {
+          finish({ kind: "unknown", error: message })
+        }
+      })
+      socket.once("connect", () => {
+        const ipc = new IPCSocket(socket)
+        const remaining = Math.max(1, Math.min(timeoutMs - (Date.now() - startedAt), timeoutMs))
+        ipc.send(createRequest("ping"), remaining).then((ping) => {
+          ipc.dispose()
+          if (settled) return
+          if (ping.ok) {
+            const id = (ping.data as any)?.instanceId
+            finish({ kind: "alive", ...(typeof id === "string" ? { instanceId: id } : {}) })
+          } else {
+            finish({ kind: "unknown", error: ping.error })
+          }
+        }).catch((err: any) => {
+          ipc.dispose()
+          const message = err instanceof Error ? err.message : String(err)
+          const code = err?.code
+          if (code === "ENOENT" || code === "ECONNREFUSED" || /ENOENT|ECONNREFUSED/.test(message)) {
+            finish({ kind: "absent" })
+          } else {
+            finish({ kind: "unknown", error: message })
+          }
+        })
+      })
+    })
   }
 
   async schedule(req: Record<string, unknown>): Promise<IPCResponse> {
@@ -286,7 +500,7 @@ export class DaemonClient {
     }
   }
 
-  async queueStatus(params: { agent?: { id: string; name?: string; clientType: string }; hostId?: string; limit?: number }): Promise<IPCResponse> {
+  async queueStatus(params: { agent?: { id: string; name?: string; clientType: string }; hostId?: string; hostname?: string; limit?: number }): Promise<IPCResponse> {
     return this.send(createRequest("queueStatus", params))
   }
 

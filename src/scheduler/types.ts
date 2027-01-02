@@ -1,3 +1,6 @@
+import type { CoordinationConflict } from "../coordinator/protocol.js"
+import type { CoordinationMetadata } from "../coordinator/task-scope.js"
+
 export type TaskIntent =
   | "inspect"
   | "search"
@@ -81,14 +84,24 @@ export interface ScheduledTask {
   connectionKey?: string
   requestIdentity?: string
   durableQueue?: true
+  /** True while a restored queue record is waiting for its original
+   *  connection binding to become healthy again. Never persisted as a new
+   *  admission; cleared as soon as execution starts. */
+  awaitingConnection?: true
+  /** Explicit recovery state for restored queue records. */
+  recoveryState?: "awaiting_connection" | "needs_review"
   submissionRejected?: true
   submissionUncertain?: true
   persistenceError?: string
   outputIncomplete?: IncompleteOutput
+  outputMissing?: IncompleteOutput
   id: string
   agentId: string
   agentName?: string
   hostId: string
+  /** Remote target hostname bound by the daemon connection, not a client
+   *  supplied label or the identity hash. */
+  hostname?: string
   profileKey: string
   sessionId: string
   command: string
@@ -110,15 +123,23 @@ export interface ScheduledTask {
   stderrTail: string
   stdoutBytes: number
   stderrBytes: number
+  /** Persisted physical bytes and file-limit flags for restart checks. */
+  stdoutStoredBytes?: number
+  stderrStoredBytes?: number
+  stdoutFileTruncated?: boolean
+  stderrFileTruncated?: boolean
+  coordination?: CoordinationMetadata
   decisionReason?: string
   timeoutMs?: number
   background?: boolean
+  /** Explicit confirmation override supplied by the caller. */
+  force?: boolean
 }
 
 export type ScheduledTaskSummary = Pick<
   ScheduledTask,
-  "id" | "agentId" | "agentName" | "hostId" | "command" | "status" | "classification" | "scheduler" | "startedAt" | "stdoutTail"
->
+  "id" | "agentId" | "agentName" | "hostId" | "hostname" | "command" | "status" | "classification" | "scheduler" | "startedAt" | "stdoutTail"
+> & Pick<ScheduledTask, "awaitingConnection" | "recoveryState">
 
 export interface TaskOutputFiles {
   stdout: string
@@ -127,10 +148,13 @@ export interface TaskOutputFiles {
 
 export interface TaskOutputResult {
   outputIncomplete?: IncompleteOutput
+  outputMissing?: IncompleteOutput
   stdout: string
   stderr: string
   stdoutBytes: number
   stderrBytes: number
+  stdoutStoredBytes?: number
+  stderrStoredBytes?: number
   stdoutPath: string
   stderrPath: string
   outputFiles: TaskOutputFiles
@@ -155,8 +179,12 @@ export interface ScheduleDecision {
   deduplicated?: boolean
   status?: ScheduledTaskStatus | "unknown"
   waitError?: string
+  coordination?: CoordinationMetadata
+  conflicts?: CoordinationConflict[]
+  preExecution?: PreExecutionResult
   result?: {
     outputIncomplete?: IncompleteOutput
+    outputMissing?: IncompleteOutput
     stdout: string
     stderr: string
     code: number
@@ -164,6 +192,8 @@ export interface ScheduleDecision {
     signal?: string
     stdoutBytes?: number
     stderrBytes?: number
+    stdoutStoredBytes?: number
+    stderrStoredBytes?: number
     stdoutPath?: string
     stderrPath?: string
     outputFiles?: TaskOutputFiles
@@ -172,7 +202,30 @@ export interface ScheduleDecision {
     stderrTruncated?: boolean
     stdoutFileTruncated?: boolean
     stderrFileTruncated?: boolean
+    coordination?: CoordinationMetadata
   }
+}
+
+export interface PreExecutionResult {
+  state: "pending" | "allowed" | "needs_confirmation" | "degraded" | "cancelled"
+  coordination?: CoordinationMetadata
+  summary?: string
+}
+
+export type ExecutionGateOutcome = "success" | "failed" | "cancelled"
+
+export interface ExecutionGateDecision {
+  execute: boolean
+  terminalStatus?: ScheduledTaskStatus
+  reason?: string
+  coordination?: CoordinationMetadata
+}
+
+export interface TaskExecutionGate {
+  /** Optional opt-out flag; a disabled gate is treated as absent. */
+  readonly enabled?: boolean
+  beforeExecute(task: ScheduledTask): Promise<ExecutionGateDecision> | ExecutionGateDecision
+  onTaskFinished(task: ScheduledTask, outcome: ExecutionGateOutcome): Promise<void> | void
 }
 
 export interface QueueStatus {
@@ -292,6 +345,9 @@ export function toSummary(task: ScheduledTask): ScheduledTaskSummary {
     agentId: task.agentId,
     agentName: task.agentName,
     hostId: task.hostId,
+    ...(task.hostname ? { hostname: task.hostname } : {}),
+    ...(task.awaitingConnection ? { awaitingConnection: true } : {}),
+    ...(task.recoveryState ? { recoveryState: task.recoveryState } : {}),
     command: task.command,
     status: task.status,
     classification: task.classification,

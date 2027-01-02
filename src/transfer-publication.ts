@@ -10,13 +10,31 @@ export class TransferDeadline {
   private readonly end: number
 
   constructor(timeout: number) {
-    this.end = performance.now() + timeout
+    this.end = performance.now() + Math.max(0, timeout)
   }
 
+  /**
+   * Exact monotonic remaining milliseconds. No rounding: callers that use the
+   * total deadline to bound another phase must be able to attribute a phase
+   * timeout to the total budget even when only a sub-millisecond fragment is
+   * left.
+   */
   remaining(stage: string): number {
     const remaining = this.end - performance.now()
     if (remaining <= 0) throw new Error(`${stage} timed out (transfer deadline exhausted)`)
-    return Math.ceil(remaining)
+    return remaining
+  }
+
+  remainingExact(stage: string): number {
+    return this.remaining(stage)
+  }
+
+  isExpired(): boolean {
+    return this.end - performance.now() <= 0
+  }
+
+  remainingMilliseconds(): number {
+    return this.end - performance.now()
   }
 
   async run<T>(stage: string, start: (signal: AbortSignal) => Promise<T>): Promise<T> {

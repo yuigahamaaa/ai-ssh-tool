@@ -17,5 +17,15 @@ describe("coordinator workspace", () => {
     assert.equal(workspacesOverlap("/srv/app", "/srv/app/api"), true)
     assert.equal(workspacesOverlap("/srv/app", "/srv/application"), false)
     assert.equal(workspacesOverlap("/srv/app/", "/srv/app"), true)
+    assert.equal(workspacesOverlap("/srv/app", "/srv/app2"), false)
+    assert.equal(workspacesOverlap("/srv/app/api", "/srv/app"), true)
+  })
+
+  it("treats the filesystem root as an ancestor of every absolute path", () => {
+    assert.equal(workspacesOverlap("/", "/"), true)
+    assert.equal(workspacesOverlap("/", "/srv/app"), true)
+    assert.equal(workspacesOverlap("/srv/app", "/"), true)
+    assert.equal(workspacesOverlap("/", "/srv/application"), true)
+    assert.equal(workspacesOverlap("/srv/app/..", "/srv"), true)
   })
 })

@@ -1,7 +1,15 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import { EventEmitter } from "node:events"
-import { RemoteCoordinatorClient, type CoordinatorTransport } from "../coordinator/client.js"
+import {
+  DEFAULT_COORDINATOR_SOCKET_PATH,
+  DEFAULT_OBSERVER_SOCKET_PATH,
+  RemoteCoordinatorClient,
+  UnixSocketCoordinatorTransport,
+  resolveCoordinatorSocketPath,
+  resolveObserverSocketPath,
+  type CoordinatorTransport,
+} from "../coordinator/client.js"
 import { createClientIdentity } from "../coordinator/protocol.js"
 
 describe("coordinator client", () => {
@@ -45,6 +53,36 @@ describe("coordinator client", () => {
     await assert.rejects(
       () => transport.request({ action: "health", protocolVersion: 1 }),
       /timed out/,
+    )
+  })
+
+  it("resolves unified environment names while preserving legacy aliases", () => {
+    assert.equal(resolveCoordinatorSocketPath({}), DEFAULT_COORDINATOR_SOCKET_PATH)
+    assert.equal(resolveCoordinatorSocketPath({ SSH_TOOL_COORDINATOR_SOCKET: "/x/coordinator.sock" }), "/x/coordinator.sock")
+    assert.equal(resolveObserverSocketPath({}), DEFAULT_OBSERVER_SOCKET_PATH)
+    assert.equal(resolveObserverSocketPath({ SSH_TOOL_OBSERVER_SOCKET: "/x/observer.sock" }), "/x/observer.sock")
+    assert.equal(resolveObserverSocketPath({ SSH_TOOL_COORDINATOR_OBSERVER_SOCKET: "/legacy/observer.sock" }), "/legacy/observer.sock")
+    assert.equal(resolveObserverSocketPath({
+      SSH_TOOL_OBSERVER_SOCKET: "/new/observer.sock",
+      SSH_TOOL_COORDINATOR_OBSERVER_SOCKET: "/legacy/observer.sock",
+    }), "/new/observer.sock")
+  })
+
+  it("rejects frames larger than 64KiB before touching the socket", async () => {
+    const transport = new UnixSocketCoordinatorTransport("/nonexistent/coordinator.sock", 50)
+    await assert.rejects(
+      () => transport.request({
+        action: "beginTask",
+        protocolVersion: 1,
+        task: {
+          clientId: "00000000-0000-4000-8000-000000000001",
+          workspace: `/${"x".repeat(70_000)}`,
+          kind: "write",
+          summary: "huge",
+          ttlMs: 60_000,
+        },
+      }),
+      /frame limit/,
     )
   })
 })

@@ -17,6 +17,19 @@ const required = [
   "dist/remote-dialect/posix.js",
   "dist/remote-dialect/powershell.js",
   "dist/remote-dialect/cmd.js",
+  "dist/scheduler/task-index.js",
+  "dist/daemon/coordination.js",
+  "dist/daemon/connection-registry.js",
+  "dist/daemon/ssh-execution.js",
+  "dist/daemon/ipc-router.js",
+  "dist/coordinator/coordination-gate.js",
+  "dist/coordinator/transfer-coordinator.js",
+  "dist/mcp/config.js",
+  "dist/mcp/helpers.js",
+  "dist/mcp/readonly-exec.js",
+  "dist/mcp/tools-context.js",
+  "dist/mcp/command-tools.js",
+  "dist/mcp/scheduler-tools.js",
 ]
 const missing = required.filter((entry) => !files.has(entry))
 if (missing.length > 0) {

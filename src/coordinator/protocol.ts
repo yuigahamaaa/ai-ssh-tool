@@ -6,6 +6,15 @@ export const MAX_SUMMARY_BYTES = 512
 export const MAX_LABEL_BYTES = 128
 export const MIN_TTL_MS = 30_000
 export const MAX_TTL_MS = 24 * 60 * 60 * 1000
+export const MAX_FRAME_BYTES = 64 * 1024
+export const MAX_RESPONSE_BYTES = 192 * 1024
+export const MAX_OBSERVED_SUMMARY_COMMAND_BYTES = 512
+export const MAX_OBSERVED_COMMAND_BYTES = 16 * 1024
+export const MAX_OBSERVED_PROCESSES = 2000
+export const MAX_OBSERVED_SESSIONS = 2000
+export const MAX_OBSERVED_CWD_BYTES = 4096
+export const MAX_OBSERVATION_SCAN_ID_BYTES = 128
+export const MAX_BATCH_SEQUENCE = 100_000
 
 export type CoordinatorSource = "ssh-tool" | "session-observer" | "process-observer" | "manual" | "ci"
 export type ActivityConfidence = "high" | "medium" | "low"
@@ -43,6 +52,56 @@ export interface CoordinationConflict {
   command?: string
 }
 
+export interface ObserverStatus {
+  lastCompleteScanAt: number | null
+  stale: boolean
+  staleAfterMs: number
+}
+
+export interface ObservedActivitySummary {
+  source: "session-observer" | "process-observer"
+  confidence: "low"
+  uid: number
+  username: string
+  workspace?: string
+  command?: string
+  riskKind?: string
+  pid?: number
+  tty?: string
+  sourceAddress?: string
+  firstSeenAt: number
+  lastSeenAt: number
+  commandTruncated?: boolean
+}
+
+export interface CoordinatorBeginTaskData {
+  taskId: string
+  leaseToken: string
+  startedAt: number
+  expiresAt: number
+  conflicts: CoordinationConflict[]
+  totalConflicts: number
+  conflictsOmitted: number
+  totalObserved: number
+  observedOmitted: number
+  observer: ObserverStatus
+  observed: ObservedActivitySummary[]
+}
+
+export type BeginTaskData = CoordinatorBeginTaskData
+
+export interface CoordinatorListActiveData {
+  conflicts: CoordinationConflict[]
+  totalConflicts: number
+  conflictsOmitted: number
+  totalObserved: number
+  observedOmitted: number
+  observer: ObserverStatus
+  observed: ObservedActivitySummary[]
+}
+
+export type ListActiveData = CoordinatorListActiveData
+
 export interface ObservedSession {
   sessionId: string
   uid: number
@@ -79,7 +138,15 @@ export type CoordinatorRequest =
   | { action: "heartbeat"; protocolVersion: number; taskId: string; leaseToken: string }
   | { action: "finishTask"; protocolVersion: number; taskId: string; leaseToken: string; outcome: TaskOutcome }
   | { action: "listActive"; protocolVersion: number; workspace?: string }
-  | { action: "submitObservation"; protocolVersion: number; sessions: ObservedSession[]; processes: ObservedProcess[] }
+  | {
+      action: "submitObservation"
+      protocolVersion: number
+      sessions: ObservedSession[]
+      processes: ObservedProcess[]
+      scanId?: string
+      sequence?: number
+      final?: boolean
+    }
   | { action: "announceTask"; protocolVersion: number; task: TaskIntent; source: "manual" | "ci" }
 
 export interface CoordinatorSuccess<T = unknown> {
@@ -124,6 +191,89 @@ function uuidField(value: unknown, name: string): string {
   const result = stringField(value, name, 128)
   if (!result || !UUID_RE.test(result)) throw new Error(`INVALID_REQUEST: invalid ${name}`)
   return result
+}
+
+function integerField(value: unknown, name: string, min: number, max: number, required = true): number | undefined {
+  if (value === undefined && !required) return undefined
+  if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
+    throw new Error(`INVALID_REQUEST: invalid ${name}`)
+  }
+  return value
+}
+
+function booleanField(value: unknown, name: string, required = true): boolean | undefined {
+  if (value === undefined && !required) return undefined
+  if (typeof value !== "boolean") throw new Error(`INVALID_REQUEST: invalid ${name}`)
+  return value
+}
+
+function validateObservedSession(value: unknown, index: number): ObservedSession {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`INVALID_REQUEST: invalid session at ${index}`)
+  const session = value as Record<string, unknown>
+  const tty = stringField(session.tty, "session tty", 128, false)
+  const sourceAddress = stringField(session.sourceAddress, "session sourceAddress", 256, false)
+  const loginAt = integerField(session.loginAt, "session loginAt", 0, Number.MAX_SAFE_INTEGER, false)
+  return {
+    sessionId: stringField(session.sessionId, "session sessionId", 256)!,
+    uid: integerField(session.uid, "session uid", 0, Number.MAX_SAFE_INTEGER)!,
+    username: stringField(session.username, "session username", 128)!,
+    ...(tty === undefined ? {} : { tty }),
+    ...(sourceAddress === undefined ? {} : { sourceAddress }),
+    ...(loginAt === undefined ? {} : { loginAt }),
+    firstSeenAt: integerField(session.firstSeenAt, "session firstSeenAt", 0, Number.MAX_SAFE_INTEGER)!,
+    lastSeenAt: integerField(session.lastSeenAt, "session lastSeenAt", 0, Number.MAX_SAFE_INTEGER)!,
+  }
+}
+
+function validateObservedProcess(value: unknown, index: number): ObservedProcess {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`INVALID_REQUEST: invalid process at ${index}`)
+  const process = value as Record<string, unknown>
+  const tty = stringField(process.tty, "process tty", 128, false)
+  const sourceAddress = stringField(process.sourceAddress, "process sourceAddress", 256, false)
+  const cwd = stringField(process.cwd, "process cwd", MAX_OBSERVED_CWD_BYTES, false)
+  if (typeof process.commandTruncated !== "boolean") throw new Error("INVALID_REQUEST: invalid process commandTruncated")
+  if (process.source !== "process-observer") throw new Error("INVALID_REQUEST: invalid process source")
+  if (process.confidence !== "low") throw new Error("INVALID_REQUEST: invalid process confidence")
+  const riskKind = stringField(process.riskKind, "process riskKind", 16)!
+  if (!["read", "write", "build", "service", "transfer"].includes(riskKind)) throw new Error("INVALID_REQUEST: invalid process riskKind")
+  return {
+    observationId: stringField(process.observationId, "process observationId", 256)!,
+    pid: integerField(process.pid, "process pid", 1, Number.MAX_SAFE_INTEGER)!,
+    parentPid: integerField(process.parentPid, "process parentPid", 0, Number.MAX_SAFE_INTEGER)!,
+    uid: integerField(process.uid, "process uid", 0, Number.MAX_SAFE_INTEGER)!,
+    username: stringField(process.username, "process username", 128)!,
+    ...(tty === undefined ? {} : { tty }),
+    ...(sourceAddress === undefined ? {} : { sourceAddress }),
+    ...(cwd === undefined ? {} : { cwd }),
+    command: stringField(process.command, "process command", MAX_OBSERVED_COMMAND_BYTES)!,
+    commandTruncated: process.commandTruncated,
+    riskKind: riskKind as ObservedProcess["riskKind"],
+    firstSeenAt: integerField(process.firstSeenAt, "process firstSeenAt", 0, Number.MAX_SAFE_INTEGER)!,
+    lastSeenAt: integerField(process.lastSeenAt, "process lastSeenAt", 0, Number.MAX_SAFE_INTEGER)!,
+    source: "process-observer",
+    confidence: "low",
+  }
+}
+
+function validateObservation(request: Record<string, unknown>): Extract<CoordinatorRequest, { action: "submitObservation" }> {
+  if (!Array.isArray(request.sessions) || !Array.isArray(request.processes)) throw new Error("INVALID_REQUEST: invalid observations")
+  if (request.sessions.length > MAX_OBSERVED_SESSIONS) throw new Error("INVALID_REQUEST: too many observed sessions")
+  if (request.processes.length > MAX_OBSERVED_PROCESSES) throw new Error("INVALID_REQUEST: too many observed processes")
+  const sessions = request.sessions.map((session, index) => validateObservedSession(session, index))
+  const processes = request.processes.map((process, index) => validateObservedProcess(process, index))
+  const hasBatchFields = request.scanId !== undefined || request.sequence !== undefined || request.final !== undefined
+  if (!hasBatchFields) {
+    return { action: "submitObservation", protocolVersion: COORDINATOR_PROTOCOL_VERSION, sessions, processes }
+  }
+  return {
+    action: "submitObservation",
+    protocolVersion: COORDINATOR_PROTOCOL_VERSION,
+    sessions,
+    processes,
+    scanId: stringField(request.scanId, "scanId", MAX_OBSERVATION_SCAN_ID_BYTES)!,
+    sequence: integerField(request.sequence, "sequence", 0, MAX_BATCH_SEQUENCE)!,
+    final: booleanField(request.final, "final")!,
+  }
 }
 
 function validateClient(value: unknown): ClientIdentity {
@@ -220,8 +370,7 @@ export function parseCoordinatorRequest(line: string): CoordinatorRequest {
         ...(request.workspace === undefined ? {} : { workspace: stringField(request.workspace, "workspace", MAX_WORKSPACE_BYTES)! }),
       }
     case "submitObservation":
-      if (!Array.isArray(request.sessions) || !Array.isArray(request.processes)) throw new Error("INVALID_REQUEST: invalid observations")
-      return { action, protocolVersion: COORDINATOR_PROTOCOL_VERSION, sessions: request.sessions as ObservedSession[], processes: request.processes as ObservedProcess[] }
+      return validateObservation(request)
   }
 }
 

@@ -58,7 +58,7 @@ export type IPCRequest =
   | { id: string; action: "bgExec"; params: { sessionId: string; subcommand: string; command?: string; taskId?: string } }
   | { id: string; action: "portForward"; params: { sessionId: string; subcommand: string; type?: string; bindAddr?: string; bindPort?: number; dstAddr?: string; dstPort?: number; forwardId?: string } }
   | { id: string; action: "schedule" | "submitSchedule"; params: ScheduleRequest }
-  | { id: string; action: "queueStatus"; params: { agent?: { id: string; name?: string; clientType: string }; hostId?: string; limit?: number } }
+  | { id: string; action: "queueStatus"; params: { agent?: { id: string; name?: string; clientType: string }; hostId?: string; hostname?: string; limit?: number } }
   | { id: string; action: "waitTask"; params: { taskId: string; timeoutMs?: number; scheduleResult?: boolean } }
   | { id: string; action: "dequeueTask"; params: { taskId: string; agent?: { id: string; name?: string; clientType: string } } }
   | { id: string; action: "cancelTask"; params: { taskId: string; agent?: { id: string; name?: string; clientType: string } } }
@@ -69,7 +69,7 @@ export type IPCRequest =
   | { id: string; action: "getCwd"; params: { agent: { id: string; name?: string; clientType: string }; host: { id: string; profileKey: string; targetHost: string; targetUser: string; displayName: string } } }
   | { id: string; action: "list" }
   | { id: string; action: "ping" }
-  | { id: string; action: "shutdown" }
+  | { id: string; action: "shutdown"; params?: { expectedInstanceId?: string } }
 
 // --- Response types ---
 
@@ -298,7 +298,7 @@ export function createRequest(
   params?: Record<string, unknown>,
 ): IPCRequest {
   const id = randomUUID()
-  if (action === "connect" || action === "connectJson" || action === "exec" || action === "disconnect" || action === "transfer" || action === "bgExec" || action === "portForward" || action === "schedule" || action === "submitSchedule" || action === "queueStatus" || action === "waitTask" || action === "dequeueTask" || action === "cancelTask" || action === "getTaskOutput" || action === "getTaskStatus" || action === "cleanupOutputs" || action === "setCwd" || action === "getCwd") {
+  if (action === "connect" || action === "connectJson" || action === "exec" || action === "disconnect" || action === "transfer" || action === "bgExec" || action === "portForward" || action === "schedule" || action === "submitSchedule" || action === "queueStatus" || action === "waitTask" || action === "dequeueTask" || action === "cancelTask" || action === "getTaskOutput" || action === "getTaskStatus" || action === "cleanupOutputs" || action === "setCwd" || action === "getCwd" || action === "shutdown") {
     return { id, action, params: params as any }
   }
   return { id, action } as IPCRequest

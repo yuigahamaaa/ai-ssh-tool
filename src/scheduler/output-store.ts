@@ -25,6 +25,7 @@ const DEFAULT_KEEP_RECENT_TASKS = 200
 
 export interface OutputEntry {
   outputIncomplete?: IncompleteOutput
+  outputMissing?: IncompleteOutput
   /** Last OUTPUT_TAIL_LIMIT bytes of stdout, used for fast tail queries. */
   stdoutTail: Buffer
   /** Last OUTPUT_TAIL_LIMIT bytes of stderr. */
@@ -33,10 +34,33 @@ export interface OutputEntry {
   stdoutBytes: number
   /** True logical byte count of stderr. */
   stderrBytes: number
+  /** Physical bytes persisted to the output files. */
+  stdoutStoredBytes: number
+  stderrStoredBytes: number
   stdoutPath: string
   stderrPath: string
   stdoutFileTruncated: boolean
   stderrFileTruncated: boolean
+  /** True when this entry was reconstructed from files after a restart. */
+  fromDisk?: boolean
+}
+
+export interface OutputPersistedState {
+  logicalBytes: { stdout: number; stderr: number }
+  storedBytes?: { stdout: number; stderr: number }
+  fileTruncated?: { stdout: boolean; stderr: boolean }
+  outputIncomplete?: IncompleteOutput
+}
+
+export interface OutputStorageMetadata {
+  stdoutBytes: number
+  stderrBytes: number
+  stdoutStoredBytes: number
+  stderrStoredBytes: number
+  stdoutFileTruncated: boolean
+  stderrFileTruncated: boolean
+  outputIncomplete?: IncompleteOutput
+  outputMissing?: IncompleteOutput
 }
 
 export interface OutputCleanupPolicy {
@@ -128,6 +152,8 @@ export class OutputStore {
       stderrTail: Buffer.alloc(0),
       stdoutBytes: 0,
       stderrBytes: 0,
+      stdoutStoredBytes: 0,
+      stderrStoredBytes: 0,
       stdoutPath: paths.stdout,
       stderrPath: paths.stderr,
       stdoutFileTruncated: false,
@@ -176,15 +202,28 @@ export class OutputStore {
   private flushQueue(taskId: string, entry: OutputEntry, stream: "stdout" | "stderr", queue: string[]): void {
     if (queue.length === 0) return
     const path = stream === "stdout" ? entry.stdoutPath : entry.stderrPath
+    const storedKey = stream === "stdout" ? "stdoutStoredBytes" as const : "stderrStoredBytes" as const
     try {
       const existing = lstatSync(path, { throwIfNoEntry: false })
       if (existing && !existing.isFile()) {
         throw Object.assign(new Error("Output path is not a regular file"), { code: existing.isDirectory() ? "EISDIR" : "EINVAL" })
       }
-      const remaining = this.maxOutputFileSize - (existing?.size ?? 0)
-      if (remaining <= 0) return
+      const existingSize = existing?.size ?? 0
+      entry[storedKey] = existingSize
+      const remaining = this.maxOutputFileSize - existingSize
+      if (remaining <= 0) {
+        if (stream === "stdout") entry.stdoutFileTruncated = true
+        else entry.stderrFileTruncated = true
+        return
+      }
       const buf = Buffer.concat(queue.map(data => Buffer.from(data, "utf8")))
-      appendFileSync(path, buf.subarray(0, remaining), { mode: 0o600 })
+      const written = buf.subarray(0, remaining)
+      if (written.length < buf.length) {
+        if (stream === "stdout") entry.stdoutFileTruncated = true
+        else entry.stderrFileTruncated = true
+      }
+      appendFileSync(path, written, { mode: 0o600 })
+      entry[storedKey] = existingSize + written.length
     } catch (err) {
       entry.outputIncomplete ??= {}
       entry.outputIncomplete[stream] = true
@@ -194,6 +233,22 @@ export class OutputStore {
       log("scheduler", "Output flush failed", {
         taskId, stream, errno: typeof code === "string" && /^E[A-Z0-9]+$/.test(code) ? code : "UNKNOWN",
       })
+    }
+  }
+
+  /** Persistable output accounting for a task record. */
+  getStorageMetadata(taskId: string): OutputStorageMetadata | undefined {
+    const entry = this.inMemory.get(taskId)
+    if (!entry) return undefined
+    return {
+      stdoutBytes: entry.stdoutBytes,
+      stderrBytes: entry.stderrBytes,
+      stdoutStoredBytes: entry.stdoutStoredBytes,
+      stderrStoredBytes: entry.stderrStoredBytes,
+      stdoutFileTruncated: entry.stdoutFileTruncated,
+      stderrFileTruncated: entry.stderrFileTruncated,
+      ...(entry.outputIncomplete ? { outputIncomplete: { ...entry.outputIncomplete } } : {}),
+      ...(entry.outputMissing ? { outputMissing: { ...entry.outputMissing } } : {}),
     }
   }
 
@@ -231,25 +286,94 @@ export class OutputStore {
     return this.readFile(this.getPaths(taskId).stderr)
   }
 
-  getOutput(taskId: string, mode: "tail" | "full" = "tail", returnLimit = DEFAULT_OUTPUT_RETURN_LIMIT): TaskOutputResult {
+  getOutput(
+    taskId: string,
+    mode: "tail" | "full" = "tail",
+    returnLimit = DEFAULT_OUTPUT_RETURN_LIMIT,
+    persisted?: OutputPersistedState,
+  ): TaskOutputResult {
     // A full read includes coalesced bytes and any loss detected flushing them.
     if (mode === "full") this.flush(taskId)
-    const entry = this.get(taskId)
+    let entry = this.get(taskId)
     const paths = this.getPaths(taskId)
-    // Use the in-memory entry's byte counters when available to avoid
-    // redundant statSync() calls. Fall back to disk only if the entry is
-    // missing (e.g. daemon restart with no in-memory state).
-    const stdoutBytes = entry?.stdoutBytes ?? this.sizeOf(paths.stdout)
-    const stderrBytes = entry?.stderrBytes ?? this.sizeOf(paths.stderr)
-    const stdoutFileTruncated = (entry?.stdoutFileTruncated ?? false) || (stdoutBytes > this.maxOutputFileSize)
-    const stderrFileTruncated = (entry?.stderrFileTruncated ?? false) || (stderrBytes > this.maxOutputFileSize)
+    if (!entry && persisted) {
+      // The task record knows about output even if the files were removed or
+      // the daemon restarted before any reader hydrated the store.
+      entry = {
+        stdoutTail: Buffer.alloc(0),
+        stderrTail: Buffer.alloc(0),
+        stdoutBytes: persisted.logicalBytes.stdout,
+        stderrBytes: persisted.logicalBytes.stderr,
+        stdoutStoredBytes: 0,
+        stderrStoredBytes: 0,
+        stdoutPath: paths.stdout,
+        stderrPath: paths.stderr,
+        stdoutFileTruncated: false,
+        stderrFileTruncated: false,
+        fromDisk: true,
+      }
+    }
+    const usePersisted = Boolean(persisted && (!entry || entry.fromDisk))
+    const runtimeEntry = entry && !entry.fromDisk ? entry : undefined
+    const physicalStdout = this.sizeOf(paths.stdout)
+    const physicalStderr = this.sizeOf(paths.stderr)
+    const stdoutBytes = usePersisted
+      ? persisted!.logicalBytes.stdout
+      : runtimeEntry?.stdoutBytes ?? entry?.stdoutBytes ?? physicalStdout
+    const stderrBytes = usePersisted
+      ? persisted!.logicalBytes.stderr
+      : runtimeEntry?.stderrBytes ?? entry?.stderrBytes ?? physicalStderr
+
+    const expectedStoredStdout = usePersisted
+      ? persisted!.storedBytes?.stdout
+      : runtimeEntry?.stdoutStoredBytes ?? entry?.stdoutStoredBytes
+    const expectedStoredStderr = usePersisted
+      ? persisted!.storedBytes?.stderr
+      : runtimeEntry?.stderrStoredBytes ?? entry?.stderrStoredBytes
+    const storedStdout = expectedStoredStdout === undefined
+      ? physicalStdout
+      : Math.min(physicalStdout, expectedStoredStdout)
+    const storedStderr = expectedStoredStderr === undefined
+      ? physicalStderr
+      : Math.min(physicalStderr, expectedStoredStderr)
+
+    const persistedFileTruncatedStdout = usePersisted
+      ? persisted!.fileTruncated?.stdout ?? (persisted!.logicalBytes.stdout > this.maxOutputFileSize)
+      : undefined
+    const persistedFileTruncatedStderr = usePersisted
+      ? persisted!.fileTruncated?.stderr ?? (persisted!.logicalBytes.stderr > this.maxOutputFileSize)
+      : undefined
+
+    const missing: IncompleteOutput = {}
+    if (expectedStoredStdout !== undefined && physicalStdout < expectedStoredStdout) missing.stdout = true
+    if (expectedStoredStderr !== undefined && physicalStderr < expectedStoredStderr) missing.stderr = true
+    // A persisted logical stream with no bytes on disk and no explicit
+    // truncation flag is also a loss, not a normal empty result.
+    if (usePersisted && persisted!.storedBytes === undefined) {
+      if (stdoutBytes > storedStdout && !persistedFileTruncatedStdout) missing.stdout = true
+      if (stderrBytes > storedStderr && !persistedFileTruncatedStderr) missing.stderr = true
+    }
+
+    const persistedIncomplete = usePersisted ? persisted!.outputIncomplete : undefined
+    const outputIncomplete: IncompleteOutput | undefined = runtimeEntry?.outputIncomplete
+      ?? persistedIncomplete
+      ?? (missing.stdout || missing.stderr ? { ...missing } : undefined)
+    const outputMissing: IncompleteOutput | undefined = runtimeEntry?.outputMissing
+      ?? (missing.stdout || missing.stderr ? { ...missing } : undefined)
+
+    const stdoutFileTruncated = runtimeEntry
+      ? runtimeEntry.stdoutFileTruncated || runtimeEntry.stdoutBytes > this.maxOutputFileSize
+      : persistedFileTruncatedStdout ?? entry?.stdoutFileTruncated ?? (stdoutBytes > this.maxOutputFileSize)
+    const stderrFileTruncated = runtimeEntry
+      ? runtimeEntry.stderrFileTruncated || runtimeEntry.stderrBytes > this.maxOutputFileSize
+      : persistedFileTruncatedStderr ?? entry?.stderrFileTruncated ?? (stderrBytes > this.maxOutputFileSize)
 
     let stdout = mode === "full"
       ? this.getFullStdout(taskId)
-      : (entry ? bufferToString(entry.stdoutTail) : this.readFileTail(paths.stdout, returnLimit))
+      : (runtimeEntry ? bufferToString(runtimeEntry.stdoutTail) : this.readFileTail(paths.stdout, returnLimit))
     let stderr = mode === "full"
       ? this.getFullStderr(taskId)
-      : (entry ? bufferToString(entry.stderrTail) : this.readFileTail(paths.stderr, returnLimit))
+      : (runtimeEntry ? bufferToString(runtimeEntry.stderrTail) : this.readFileTail(paths.stderr, returnLimit))
     let stdoutTruncated = stdoutBytes > Buffer.byteLength(stdout) || stdoutFileTruncated
     let stderrTruncated = stderrBytes > Buffer.byteLength(stderr) || stderrFileTruncated
 
@@ -263,11 +387,14 @@ export class OutputStore {
     }
 
     return {
-      ...(entry?.outputIncomplete && { outputIncomplete: entry.outputIncomplete }),
+      ...(outputIncomplete && { outputIncomplete }),
+      ...(outputMissing && { outputMissing }),
       stdout,
       stderr,
       stdoutBytes,
       stderrBytes,
+      stdoutStoredBytes: storedStdout,
+      stderrStoredBytes: storedStderr,
       stdoutPath: paths.stdout,
       stderrPath: paths.stderr,
       outputFiles: paths,
@@ -376,10 +503,13 @@ export class OutputStore {
       stderrTail: stderr,
       stdoutBytes: this.sizeOf(paths.stdout),
       stderrBytes: this.sizeOf(paths.stderr),
+      stdoutStoredBytes: this.sizeOf(paths.stdout),
+      stderrStoredBytes: this.sizeOf(paths.stderr),
       stdoutPath: paths.stdout,
       stderrPath: paths.stderr,
       stdoutFileTruncated: false,
       stderrFileTruncated: false,
+      fromDisk: true,
     }
     this.inMemory.set(taskId, entry)
     return entry

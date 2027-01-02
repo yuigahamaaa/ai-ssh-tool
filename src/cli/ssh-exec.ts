@@ -163,7 +163,7 @@ function parseArgs(): {
   ssh-exec daemon sessions                                      查看活跃会话
   ssh-exec daemon disconnect <sessionId>                        断开指定会话
 	  ssh-exec daemon ping                                          检查 daemon 状态
-	  ssh-exec daemon transfer --action upload --local <path> --remote <path> [--overwrite overwrite|skip|rename|backup]
+	  ssh-exec daemon transfer --action upload --local <path> --remote <path> [--overwrite overwrite|skip|rename|backup] [--force]
 	  ssh-exec daemon bg-exec --sub start|status|output|cancel|list ...
 	  ssh-exec daemon port-forward --sub start|stop|list --type local|remote ...
 	  ssh-exec mcp [--config <json文件>|--profile-name <名称>]       启动 MCP server
@@ -194,6 +194,7 @@ function parseArgs(): {
 		  --timeout <ms>              Transfer deadline in milliseconds
 
 	--debug                   开启调试日志
+	--force                   daemon transfer: 用户确认后强制通过协调冲突（默认冲突不执行）
 
 持久化模式（daemon）:
   首次 exec 自动启动 daemon，后续命令复用已有 SSH 连接，无需重复握手。
@@ -491,6 +492,7 @@ export async function handleDaemonTransfer(args: string[]): Promise<void> {
   let lineEnding: "auto" | "lf" | "crlf" | "binary" | undefined
   let encoding: "auto" | "utf8" | "gbk" | "latin1" | undefined
   let timeout: number | undefined
+  let force = false
 
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--config" && i + 1 < args.length) {
@@ -519,6 +521,8 @@ export async function handleDaemonTransfer(args: string[]): Promise<void> {
       encoding = args[++i] as any
     } else if (args[i] === "--timeout" && i + 1 < args.length) {
       timeout = parsePositiveInt("--timeout", args[++i])
+    } else if (args[i] === "--force") {
+      force = true
     }
   }
 
@@ -614,6 +618,7 @@ export async function handleDaemonTransfer(args: string[]): Promise<void> {
               lineEnding,
               encoding,
               timeout,
+              force,
             },
           }),
           transferDeadlineMs + 10_000,

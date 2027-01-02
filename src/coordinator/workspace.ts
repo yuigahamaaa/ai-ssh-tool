@@ -15,8 +15,14 @@ export function normalizeWorkspace(value: string): string {
   return parts.length === 0 ? "/" : `/${parts.join("/")}`
 }
 
+function containsPath(parent: string, child: string): boolean {
+  if (parent === child) return true
+  if (parent === "/") return child.startsWith("/")
+  return child.startsWith(`${parent}/`)
+}
+
 export function workspacesOverlap(left: string, right: string): boolean {
   const a = normalizeWorkspace(left)
   const b = normalizeWorkspace(right)
-  return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`)
+  return containsPath(a, b) || containsPath(b, a)
 }

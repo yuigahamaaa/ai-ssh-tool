@@ -4,7 +4,7 @@ export interface DialectSpec {
   readonly kind: DialectKind
   /** 包装命令：PID 标记写到 stderr + 以正确方言执行用户命令 */
   buildExec(command: string, opts?: { cwd?: string; env?: Record<string, string> }): string
-  /** 后台启动（POSIX: setsid；Windows: Start-Process / start /b） */
+  /** 后台启动（POSIX: setsid；Windows: ProcessStartInfo / start /b） */
   buildBackground(command: string, opts?: { cwd?: string; env?: Record<string, string> }): string
   /** 终止进程。group=true 时先杀进程组（负 PGID）再回退单 PID */
   buildKill(pid: number, opts?: { group?: boolean; signal?: "TERM" | "HUP" | "KILL" }): string

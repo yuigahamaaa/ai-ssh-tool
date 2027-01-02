@@ -232,6 +232,16 @@ Foreground output is bounded to protect the AI context. Full stdout/stderr are w
 }
 ```
 
+Output metadata distinguishes file-size truncation (`stdoutFileTruncated` / `stderrFileTruncated`, with logical `stdoutBytes` and physical `stdoutStoredBytes`), inline return-limit truncation (`stdoutTruncated` / `stderrTruncated`), and loss (`outputIncomplete` / `outputMissing`). These fields are persisted and reconciled against physical file lengths after a daemon restart; output exactly at the file limit is not reported as truncated.
+
+MCP read-only file tools (`ssh_read_file`, `ssh_stat`, `ssh_exists`, `ssh_list_dir`, `ssh_grep`, `ssh_find`) propagate the actual session key to select one remote dialect for both command construction and execution, and execute their internally constructed, safely quoted templates through a trusted internal read-only path without adding a force bypass; raw `ssh_exec` compound-command policy remains unchanged. PowerShell metadata counts UTF-8 bytes and lines, content pagination is line-based, and existence checks distinguish absence from permission/transport or unexpected command failures; legacy POSIX behavior remains compatible.
+
+Queued tasks admitted durably before a restart wait for their original connection binding and are dispatched automatically once that exact connection is healthy again; they are not replayed for other configurations or after stale/uncertain running records. Legacy queued records without a binding are marked for review instead of executing. Task records store the daemon-bound target `hostname` (not the identity hash): `ssh_list_tasks` and `ssh_queue_status` accept `hostname` filtering before collection limits, while `hostId` remains exact.
+
+Optional remote coordination is opt-in with `SSH_TOOL_ENABLE_COORDINATOR=1`. Non-read commands and transfers perform a bounded pre-execution `beginTask` check after capacity is acquired and before any runner or transfer side effect. Conflicts return `action: "needs_confirmation"` with readable `coordination` metadata and execute nothing; async failed-task guidance keeps conflict results distinct from ordinary failures, and after user confirmation submit a new request with `force=true` (CLI/MCP transfer also accept `force` / `--force`). Relative remote transfer paths are resolved against the actual remote working directory before coordination; registration/begin and path probing share one monotonic total transfer deadline, so a phase timeout caused by that total budget always aborts before transfer side effects, while an independent shorter coordination timeout may still degrade with a warning when valid total time remains. Budgeted coordinator responses expose `totalConflicts`/`conflictsOmitted`/`totalObserved`/`observedOmitted`; conflict blocking remains active whenever counts report conflicts, and force warnings include omitted counts. Observations only add a low-confidence warning. Unavailable coordination degrades with a warning and never blocks ordinary SSH work. `SSH_TOOL_COORDINATION_TIMEOUT_MS` bounds the pre-execution wait.
+
+`daemon stop` binds to the original daemon `instanceId`, socket path and transport (`expectedInstanceId` is also checked by the daemon; bare legacy shutdown IPC remains accepted), probes only the original path within one total deadline, and verifies that same instance exited. It returns non-zero and reports `SHUTDOWN_UNKNOWN` when exit cannot be confirmed; it never reconnects to another candidate or sends shutdown to a replacement instance.
+
 #### 4. Virtual Working Directory
 
 `ssh_cd` sets the default cwd for this AI session on a specific host. Later `ssh_exec` and `ssh_schedule` calls use it when `cwd` is omitted. It does not affect other AI sessions or shared SSH sessions.
@@ -807,6 +817,16 @@ MCP 默认返回无缩进 JSON。调度结果包含 `ok`、`kind`、`data`、`ag
   }
 }
 ```
+
+输出元数据区分文件大小截断（`stdoutFileTruncated` / `stderrFileTruncated`，同时给出逻辑长度 `stdoutBytes` 与落盘长度 `stdoutStoredBytes`）、返回长度截断（`stdoutTruncated` / `stderrTruncated`）和丢失（`outputIncomplete` / `outputMissing`）。重启后会和物理文件长度核对恢复；恰好达到文件上限不会误报截断。
+
+MCP 只读文件工具（`ssh_read_file`、`ssh_stat`、`ssh_exists`、`ssh_list_dir`、`ssh_grep`、`ssh_find`）使用真实会话键选择同一种远端方言来构造并执行内部固定模板，经可信内部只读执行路径运行而不新增 force 旁路；原始 `ssh_exec` 复合命令策略不变。PowerShell 元数据统计按 UTF-8 字节与行数计算，内容按行分页；存在性检查区分不存在与权限/传输/异常命令失败；旧 POSIX 行为保持兼容。
+
+重启前已持久受理的排队任务只等待原连接绑定，原配置重新健康后自动派发一次，不会被其他配置或残留运行记录唤醒/重放；缺少绑定的旧排队记录会明确标记待核查而不会执行。任务记录保存 daemon 连接绑定的真实目标 `hostname`（不是标识 hash）：`ssh_list_tasks` 和 `ssh_queue_status` 支持 `hostname` 筛选并在各集合 limit 前生效，`hostId` 仍保持精确匹配。
+
+可选远端协作需显式设置 `SSH_TOOL_ENABLE_COORDINATOR=1`。写/构建/服务类命令和传输在获得容量后、真实执行器或传输副作用前执行有界 `beginTask` 检查。存在冲突时返回 `action: "needs_confirmation"` 和可读 `coordination` 摘要，且零执行；异步任务的失败态指引不会把冲突当成普通失败去重跑，用户确认后以新请求加 `force=true` 重试（CLI/MCP 传输也支持 `force` / `--force`）。相对远端传输路径先在真实远端工作目录下解析；注册、begin 和工作目录探测共享同一个单调总 deadline，若阶段超时由总预算触发则绝不开始传输副作用；独立的更短协调超时且仍有有效总时间时才显式降级并携带 warning。受预算裁剪的协调响应会给出 `totalConflicts`/`conflictsOmitted`/`totalObserved`/`observedOmitted`；只要计数显示有冲突就保持阻断，force 告警会包含省略数量。观察记录只作为低可信提示附带 warning。协调器不可用时有界降级并携带 warning，不阻断普通 SSH 功能。`SSH_TOOL_COORDINATION_TIMEOUT_MS` 可调有界等待时间。
+
+`daemon stop` 绑定原 `instanceId`、socket 路径和原传输连接（daemon 也会校验可选 `expectedInstanceId`，仍兼容无参数旧 shutdown IPC），只探测原路径并在同一总限时内确认原实例退出；无法确认时非零退出并报告 `SHUTDOWN_UNKNOWN`，不会自动重连其他候选路径，也不会向替代实例发送 shutdown。
 
 #### 4. 虚拟工作目录
 

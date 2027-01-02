@@ -12,18 +12,17 @@
  */
 
 import { createServer, connect as netConnect, type Server, type Socket } from "net"
-import type { Client, ClientChannel } from "ssh2"
 import { readFileSync, writeFileSync, unlinkSync, existsSync, mkdirSync, chmodSync, lstatSync, realpathSync, linkSync, renameSync, openSync, writeSync, fsyncSync, closeSync } from "fs"
 import { createHash, randomUUID } from "crypto"
 import { spawn } from "child_process"
 import { pathToFileURL } from "url"
 import { dirname, resolve, join } from "path"
-import { StringDecoder } from "string_decoder"
 import { SSHGateway } from "./gateway.js"
 import { resolveRemoteCwd } from "./remote-shell.js"
 import { ExecTaskManager } from "./exec-task-manager.js"
 import { targetIdentityHash } from "./scheduler/connection-contract.js"
 import { upload, download } from "./file-transfer.js"
+import { TransferDeadline } from "./transfer-publication.js"
 import { PortForwardManager } from "./port-forwarding.js"
 import { enableDebug, log, logError } from "./logger.js"
 import {
@@ -40,7 +39,6 @@ import { SchedulerService } from "./scheduler/scheduler-service.js"
 import { BatchedPersistenceStore, PersistenceStore } from "./scheduler/persistence-store.js"
 import { migrateExecTasks } from "./scheduler/migrator.js"
 import type { AgentIdentity, HostIdentity, ScheduleRequest, ScheduledTask, TaskOutputResult, TaskRunResult } from "./scheduler/types.js"
-import { getDialect } from "./remote-dialect/index.js"
 import {
   getLegacyExecTasksDir,
   getSchedulerDir,
@@ -49,190 +47,22 @@ import {
   getLegacyDaemonPidPath,
   getLegacyDaemonSocketPath,
 } from "./paths.js"
-import { SshExecCoordinatorTransport, RemoteCoordinatorClient } from "./coordinator/client.js"
-import { CoordinatorTaskScope } from "./coordinator/task-scope.js"
+import { DaemonCoordination } from "./daemon/coordination.js"
+import { createDaemonTaskRunner } from "./daemon/ssh-execution.js"
+import { DaemonConnectionRegistry, type DaemonSession } from "./daemon/connection-registry.js"
+import { DaemonIpcRouter, DEFAULT_DAEMON_RESOURCE_LIMITS } from "./daemon/ipc-router.js"
+export { execScheduledStream, execScheduledStreamHandle } from "./daemon/ssh-execution.js"
+export type { ScheduledStreamHandle } from "./daemon/ssh-execution.js"
 import { buildInfo } from "./build-info.js"
 
-interface DaemonSession {
-  sessionId: string
-  configHash: string
-  /** Remote target identity hash (host/port/user). Scheduler tasks are keyed
-   *  by this, so rebinding can find the session even when the config hash
-   *  (which includes credentials) differs from the task's hostId. */
-  targetHash?: string
-}
-
-interface CachedConfig {
-  hash: string
-  mtime: number
-  content: string           // raw JSON string, avoids re-read on cache hit
-  parsed?: Record<string, unknown>  // pre-parsed config object, avoids double JSON.parse
-}
-
-const BACKGROUND_HANDLE_TIMEOUT_MS = 5 * 60 * 1000
 /**
  * Safest "full" output size to ship over IPC. IPCMessageParser rejects frames
  * over 16MB; JSON serialization adds ~1.5-2x, so staying well under the frame
  * cap avoids both transfer failures and multi-copy memory spikes on the daemon.
  */
 const FULL_IPC_SAFE_LIMIT = 8 * 1024 * 1024
-
-/** IPC request lanes. Heavy resource users (exec/transfer/wait) are bounded
- *  independently; light requests are never blocked by them. */
-type RequestLane = "control" | "light" | "exec" | "transfer" | "wait"
-
-interface DaemonResourceLimits {
-  maxInflightPerSocket: number
-  maxInflightExec: number
-  maxInflightTransfers: number
-  maxInflightWaits: number
-}
-
-const DEFAULT_DAEMON_RESOURCE_LIMITS: DaemonResourceLimits = {
-  maxInflightPerSocket: 16,
-  maxInflightExec: 4,
-  maxInflightTransfers: 2,
-  maxInflightWaits: 32,
-}
-
-const PID_MARKER_PREFIX = "SSH_TOOL_PID:"
 const DAEMON_OWNERSHIP_WAIT_MS = 5000
-
-/**
- * Incrementally decodes one output stream (UTF-8 code points may be split
- * across chunks) and optionally strips/captures the dialect PID marker even
- * when the marker itself is split across arbitrary chunk boundaries.
- */
-class IncrementalOutputFilter {
-  private decoder = new StringDecoder("utf8")
-  private pending = ""
-  private ended = false
-  private markerResolved = false
-
-  constructor(
-    private readonly onText: (text: string) => void,
-    private readonly tryCapturePid?: (pid: number) => boolean,
-  ) {}
-
-  write(chunk: Buffer): void {
-    if (this.ended) return
-    const text = this.decoder.write(chunk)
-    if (!text) return
-    if (!this.tryCapturePid || this.markerResolved) {
-      this.onText(text)
-      return
-    }
-    this.pending += text
-    this.drain(false)
-  }
-
-  end(): void {
-    if (this.ended) return
-    this.ended = true
-    const tail = this.decoder.end()
-    if (tail) {
-      if (this.tryCapturePid && !this.markerResolved) this.pending += tail
-      else this.onText(tail)
-    }
-    if (this.tryCapturePid && !this.markerResolved) {
-      this.drain(true)
-      if (this.pending) {
-        const rest = this.pending
-        this.pending = ""
-        this.onText(rest)
-      }
-    } else if (this.pending) {
-      const rest = this.pending
-      this.pending = ""
-      this.onText(rest)
-    }
-  }
-
-  private drain(final: boolean): void {
-    if (!this.tryCapturePid || this.markerResolved) {
-      if (this.pending) {
-        const text = this.pending
-        this.pending = ""
-        this.onText(text)
-      }
-      return
-    }
-    while (this.pending.length > 0) {
-      const idx = this.pending.indexOf(PID_MARKER_PREFIX)
-      if (idx < 0) {
-        if (final) {
-          const text = this.pending
-          this.pending = ""
-          this.onText(text)
-          return
-        }
-        let keep = 0
-        const max = Math.min(this.pending.length, PID_MARKER_PREFIX.length - 1)
-        for (let len = max; len > 0; len--) {
-          if (PID_MARKER_PREFIX.startsWith(this.pending.slice(-len))) {
-            keep = len
-            break
-          }
-        }
-        const emitLen = this.pending.length - keep
-        if (emitLen > 0) {
-          const text = this.pending.slice(0, emitLen)
-          this.pending = this.pending.slice(emitLen)
-          this.onText(text)
-        }
-        return
-      }
-      if (idx > 0) {
-        const text = this.pending.slice(0, idx)
-        this.pending = this.pending.slice(idx)
-        this.onText(text)
-        continue
-      }
-      if (this.pending.length <= PID_MARKER_PREFIX.length) {
-        if (final) {
-          const text = this.pending
-          this.pending = ""
-          this.markerResolved = true
-          this.onText(text)
-        }
-        return
-      }
-      const rest = this.pending.slice(PID_MARKER_PREFIX.length)
-      const digitMatch = /^(\d+)/.exec(rest)
-      if (!digitMatch) {
-        const text = this.pending
-        this.pending = ""
-        this.markerResolved = true
-        this.onText(text)
-        return
-      }
-      const digits = digitMatch[1]
-      const afterDigits = rest.slice(digits.length)
-      if ((afterDigits.length === 0 || afterDigits === "\r") && !final) {
-        // Wait for the terminating character so split digits ("12" + "34")
-        // are not captured as a truncated PID, and so split CRLF terminators
-        // are consumed as part of the marker.
-        return
-      }
-      const pid = parseInt(digits, 10)
-      let consume = PID_MARKER_PREFIX.length + digits.length
-      if (this.pending[consume] === "\r" && this.pending[consume + 1] === "\n") consume += 2
-      else if (this.pending[consume] === "\n") consume += 1
-      else if (this.pending[consume] === "\r" && final) consume += 1
-      const captured = this.tryCapturePid(pid)
-      if (captured) {
-        this.pending = this.pending.slice(consume)
-        this.markerResolved = true
-      } else {
-        const text = this.pending
-        this.pending = ""
-        this.markerResolved = true
-        this.onText(text)
-        return
-      }
-    }
-  }
-}
+type DaemonResourceLimits = import("./daemon/ipc-router.js").DaemonResourceLimits
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolveDelay) => setTimeout(resolveDelay, ms))
@@ -309,34 +139,6 @@ async function probeDaemonIpc(socketPath: string, timeoutMs = 400): Promise<"occ
   })
 }
 
-function mapLegacyHost(host: any): {
-  host: string
-  port: number
-  username: string
-  password?: string
-  privateKey?: string
-  strictHostKeyChecking?: any
-  knownHostsPath?: string
-} {
-  return {
-    host: host.host,
-    port: host.port ?? 22,
-    username: host.username,
-    password: host.password,
-    privateKey: host.privateKey,
-    strictHostKeyChecking: host.strictHostKeyChecking,
-    knownHostsPath: host.knownHostsPath,
-  }
-}
-
-function buildLegacyConnectConfig(config: any, name: string) {
-  return {
-    ...mapLegacyHost(config.target),
-    jumpHosts: (config.gateways ?? []).map((g: any) => mapLegacyHost(g)),
-    name,
-  }
-}
-
 function publicTask(task: ScheduledTask): Omit<ScheduledTask, "requestIdentity" | "durableQueue" | "submissionRejected" | "submissionUncertain" | "connectionKey"> {
   const { requestIdentity, durableQueue, submissionRejected, submissionUncertain, connectionKey, ...result } = task
   return result
@@ -359,168 +161,12 @@ function scheduleResultExitCode(task: ScheduledTask): number {
   return typeof raw === "number" && raw !== 0 ? raw : 1
 }
 
-interface SocketRequestState {
-  inflight: number
-  controlInflight: number
-  closed: boolean
-}
-
 interface DaemonOwnershipPaths {
   pidPath: string
   lockPath: string
   legacyPidPaths: string[]
   legacySocketPaths: string[]
   isolated: boolean
-}
-
-interface ScheduledStreamHandle {
-  promise: Promise<TaskRunResult>
-  stop: () => void
-}
-
-function execScheduledStreamSingle(
-  client: Client,
-  command: string,
-  timeoutMs: number,
-  onOutput?: (stdout: string, stderr: string) => void,
-  onPid?: (pid: number) => void,
-  sessionKey?: string,
-  cwd?: string,
-): ScheduledStreamHandle {
-  let stopHandle: () => void = () => {}
-  const promise = new Promise<TaskRunResult>((resolve, reject) => {
-    const wrappedCommand = getDialect(sessionKey).buildExec(command, cwd ? { cwd } : undefined)
-    let pid: number | null = null
-    let pidCaptured = false
-    let settled = false
-    let timer: ReturnType<typeof setTimeout> | null = null
-    let streamRef: ClientChannel | null = null
-    const capturePid = (value: number): boolean => {
-      if (pidCaptured) return false
-      pid = value
-      pidCaptured = true
-      onPid?.(value)
-      return true
-    }
-    const stdoutFilter = new IncrementalOutputFilter((text) => {
-      if (!settled) onOutput?.(text, "")
-    })
-    const stderrFilter = new IncrementalOutputFilter((text) => {
-      if (!settled) onOutput?.("", text)
-    }, capturePid)
-    let filtersEnded = false
-    const finishFilters = (): void => {
-      if (filtersEnded) return
-      filtersEnded = true
-      stdoutFilter.end()
-      stderrFilter.end()
-    }
-
-    const settle = (fn: () => void): void => {
-      if (settled) return
-      settled = true
-      if (timer) {
-        clearTimeout(timer)
-        timer = null
-      }
-      fn()
-    }
-    stopHandle = () => {
-      if (settled) return
-      settle(() => resolve({ code: 130, stdout: "", stderr: "", signal: "SIGTERM" }))
-      if (pid) {
-        const killCmd = getDialect(sessionKey).buildKill(pid)
-        try { client.exec(killCmd, () => {}) } catch {}
-      }
-      if (streamRef) {
-        try { streamRef.close() } catch {}
-      }
-    }
-
-    // Start the deadline before asking ssh2 to open a channel. A dead or
-    // half-open connection can leave the exec callback pending forever.
-    timer = setTimeout(() => {
-      if (settled) return
-      finishFilters()
-      settle(() => resolve({ code: 124, stdout: "", stderr: "", signal: "TERM", timedOut: true }))
-      if (pid) {
-        const killCmd = getDialect(sessionKey).buildKill(pid)
-        try { client.exec(killCmd, () => {}) } catch {}
-      }
-      if (streamRef) {
-        try { streamRef.close() } catch {}
-      }
-    }, timeoutMs)
-
-    try {
-      client.exec(wrappedCommand, (err: Error | undefined, stream: ClientChannel) => {
-        if (err) {
-          settle(() => reject(new Error(`Failed to exec: ${err.message}`)))
-          return
-        }
-        streamRef = stream
-        if (settled) {
-          try { stream.close() } catch {}
-          return
-        }
-
-        stream.on("data", (data: Buffer) => {
-          if (!settled) stdoutFilter.write(data)
-        })
-
-        stream.stderr.on("data", (data: Buffer) => {
-          if (settled) return
-          stderrFilter.write(data)
-        })
-
-        stream.on("close", (code?: number, signal?: string) => {
-          if (settled) return
-          finishFilters()
-          if (code === undefined) {
-            settle(() => reject(new Error("Stream closed without an exit code (connection may have dropped)")))
-            return
-          }
-          settle(() => resolve({ code, stdout: "", stderr: "", signal }))
-        })
-
-        stream.on("error", (streamErr: Error) => {
-          if (settled) return
-          settle(() => reject(new Error(`Stream error: ${streamErr.message}`)))
-        })
-      })
-    } catch (err) {
-      settle(() => reject(err instanceof Error ? err : new Error(String(err))))
-    }
-  })
-  return { promise, stop: () => stopHandle() }
-}
-
-export function execScheduledStreamHandle(
-  client: Client,
-  command: string,
-  timeoutMs: number,
-  onOutput?: (stdout: string, stderr: string) => void,
-  onPid?: (pid: number) => void,
-  cwd?: string,
-  sessionKey?: string,
-): ScheduledStreamHandle {
-  // Keep the entire user command in one remote shell. Splitting on `;` here
-  // changes shell state and makes the timeout apply once per segment. The
-  // dialect wrapper owns cwd construction so Windows never receives a POSIX
-  // `cd ... &&` prefix.
-  return execScheduledStreamSingle(client, command, timeoutMs, onOutput, onPid, sessionKey, cwd)
-}
-
-export async function execScheduledStream(
-  client: Client,
-  command: string,
-  timeoutMs: number,
-  onOutput?: (stdout: string, stderr: string) => void,
-  onPid?: (pid: number) => void,
-  cwd?: string,
-  sessionKey?: string,
-): Promise<{ code: number; stdout: string; stderr: string; signal?: string }> {
-  return execScheduledStreamHandle(client, command, timeoutMs, onOutput, onPid, cwd, sessionKey).promise
 }
 
 export class SSHDaemon {
@@ -531,20 +177,14 @@ export class SSHDaemon {
   private idleSweeper: ReturnType<typeof setInterval> | null = null
   private sockets = new Set<Socket>()
   private sessionMap = new Map<string, DaemonSession>() // configHash -> session
-  private configCache = new Map<string, CachedConfig>() // path -> cached hash
-  /**
-   * In-flight connect promises keyed by config hash. Concurrent connect
-   * requests for the same config share one underlying SSH connection instead
-   * of racing to create duplicate sessions.
-   */
-  private pendingConnects = new Map<string, Promise<{ sessionId: string; configHash: string; reused: boolean }>>()
+  private readonly connections: DaemonConnectionRegistry
+  private readonly ipcRouter: DaemonIpcRouter
   private startedAt = Date.now()
   private forwardManagers = new Map<string, PortForwardManager>()
   private directTasks?: ExecTaskManager
-  private coordinatorScopes = new Map<string, CoordinatorTaskScope>()
   private coordinatorClientId = randomUUID()
   private coordinatorInstallationId = randomUUID()
-  private coordinatorRegisteredClients = new Set<string>()
+  private coordinationInstance: DaemonCoordination | undefined
   private readonly coordinatorEnabled: boolean
   private schedulerInstance: SchedulerService | undefined
   private schedulerCreatedByDaemon = false
@@ -554,15 +194,8 @@ export class SSHDaemon {
   private dataLockPath: string | null = null
   private pidWritten = false
   private stopping = false
+  private stopPromise: Promise<void> | null = null
   private resourceLimits: DaemonResourceLimits
-  private socketRequestStates = new WeakMap<Socket, SocketRequestState>()
-  private inflightByLane: Record<RequestLane, number> = {
-    control: 0,
-    light: 0,
-    exec: 0,
-    transfer: 0,
-    wait: 0,
-  }
   private readonly signalShutdownHandler = () => { this.shutdown().catch((err) => log("daemon", `signal shutdown failed: ${err.message}`)) }
 
   constructor(opts?: { pipePath?: string; idleTimeoutMs?: number; scheduler?: SchedulerService; resourceLimits?: Partial<DaemonResourceLimits>; enableCoordinator?: boolean }) {
@@ -587,199 +220,77 @@ export class SSHDaemon {
     if (opts?.scheduler) {
       this.schedulerInstance = opts.scheduler
     }
+    this.connections = new DaemonConnectionRegistry({
+      gateway: this.gateway,
+      sessionMap: this.sessionMap,
+      cleanupSession: (sessionId) => this.cleanupSession(sessionId),
+      onConnectionReady: (configHash) => {
+        try {
+          this.scheduler.notifyConnectionReady(configHash)
+        } catch (err) {
+          log("daemon", `scheduler wake failed: ${(err as Error).message}`)
+        }
+      },
+      isStopping: () => this.stopping,
+    })
+    this.ipcRouter = new DaemonIpcRouter({
+      handleConnect: (req) => this.handleConnect(req),
+      handleConnectJson: (req) => this.handleConnectJson(req),
+      handleExec: (req) => this.handleExec(req),
+      handleDisconnect: (req) => this.handleDisconnect(req),
+      handleTransfer: (req) => this.handleTransfer(req),
+      handleBgExec: (req) => this.handleBgExec(req),
+      handlePortForward: (req) => this.handlePortForward(req),
+      handleSchedule: (req, submitOnly) => this.handleSchedule(req, submitOnly),
+      handleQueueStatus: (req) => this.handleQueueStatus(req),
+      handleWaitTask: (req) => this.handleWaitTask(req),
+      handleDequeueTask: (req) => this.handleDequeueTask(req),
+      handleSetCwd: (req) => this.handleSetCwd(req),
+      handleGetCwd: (req) => this.handleGetCwd(req),
+      handleCancelTask: (req) => this.handleCancelTask(req),
+      handleGetTaskOutput: (req) => this.handleGetTaskOutput(req),
+      handleGetTaskStatus: (req) => this.handleGetTaskStatus(req),
+      handleCleanupOutputs: (req) => this.handleCleanupOutputs(req),
+      handlePing: (req) => this.handlePing(req),
+      handleList: (req) => this.handleList(req),
+      handleShutdown: (socket, req) => this.handleShutdown(socket, req),
+    }, this.resourceLimits)
   }
 
   private ensureScheduler(): SchedulerService {
     if (this.schedulerInstance) return this.schedulerInstance
     this.schedulerCreatedByDaemon = true
+    const coordination = this.ensureCoordination()
     this.schedulerInstance = new SchedulerService({
-      hooks: {
-        onTaskStarted: (task) => { this.beginCoordinatorTask(task) },
-        onTaskFinished: (task) => { this.finishCoordinatorTask(task) },
-      },
+      executionGate: this.coordinatorEnabled ? coordination : undefined,
+      isConnectionReady: (task) => this.isTaskConnectionReady(task),
       // Only rebuildable metadata may use the batch; admission, dispatch,
       // and terminal task records are written through synchronously.
       persistence: new BatchedPersistenceStore(new PersistenceStore()),
-      runner: {
-        start: (task, onOutput) => {
-          const conn = this.resolveTaskConnection(task)
-          if (!conn) return Promise.reject(new Error(`Session ${task.sessionId} not found for scheduled task`))
-          const release = this.acquireSessionActivity(task.sessionId)
-          try {
-            const handle = execScheduledStreamHandle(
-              conn.getFinalClient(),
-              task.command,
-              task.timeoutMs ?? 120_000,
-              onOutput,
-              (pid) => { task.pid = pid },
-              task.effectiveCwd,
-              conn.getHostId?.() ?? task.hostId,
-            )
-            return Object.assign(handle.promise.finally(release), { stop: handle.stop })
-          } catch (err) {
-            release()
-            throw err
-          }
-        },
-        cancel: (task) => {
-          // Backstop cancel: if the scheduler's own background-task
-          // controller couldn't stop the stream (shouldn't happen, but
-          // guards against partial setups), try killing by PID.
-          if (!task.pid) return false
-          // Only kill on the ORIGINAL session. If the task was rebound to a
-          // different session (resolveTaskConnection mutates task.sessionId),
-          // the recorded PID belongs to a process on the old (dead) session
-          // and killing that PID on the new session risks killing an unrelated
-          // process that reused the number.
-          const direct = this.gateway.sessions.getConnection(task.sessionId)
-          if (!direct || !direct.isConnected()) return false
-          const client = direct.getFinalClient()
-          const killCmd = getDialect(direct.getHostId()).buildKill(task.pid, { group: true })
-          client.exec(killCmd, () => {})
-          return true
-        },
-        startBackground: (
-          task: any,
-          onOutput: (stdout: string, stderr: string) => void,
-          onClose: (code: number, signal?: string, timedOut?: boolean) => void
-        ) => {
-          const conn = this.resolveTaskConnection(task)
-          if (!conn) throw new Error(`Session ${task.sessionId} not found for background task`)
-          const client = conn.getFinalClient()
-          const hostId = conn.getHostId()
-
-          const wrappedCommand = getDialect(hostId).buildBackground(task.command, task.effectiveCwd ? { cwd: task.effectiveCwd } : undefined)
-          const release = this.acquireSessionActivity(task.sessionId)
-
-          let currentPid: number | null = null
-          let pidCaptured = false
-          let closed = false
-          let stream: ClientChannel | null = null
-          let timeoutId: ReturnType<typeof setTimeout> | null = null
-          let execStartTimeout: ReturnType<typeof setTimeout> | null = null
-          const handleTimeoutMs = typeof task.timeoutMs === "number" && Number.isFinite(task.timeoutMs) && task.timeoutMs > 0
-            ? task.timeoutMs
-            : BACKGROUND_HANDLE_TIMEOUT_MS
-
-          const clearTimers = (): void => {
-            if (timeoutId) { clearTimeout(timeoutId); timeoutId = null }
-            if (execStartTimeout) { clearTimeout(execStartTimeout); execStartTimeout = null }
-          }
-
-          const finalize = (code: number, signal?: string, timedOut?: boolean) => {
-            if (closed) return
-            closed = true
-            clearTimers()
-            if (stream) { try { stream.close() } catch { /* best-effort */ } }
-            release()
-            onClose(code, signal, timedOut)
-          }
-
-          const killPid = (): void => {
-            if (!currentPid) return
-            try {
-              const killCmd = getDialect(hostId).buildKill(currentPid, { group: true })
-              client.exec(killCmd, () => {})
-            } catch { /* best-effort */ }
-          }
-
-          const capturePid = (value: number): boolean => {
-            if (pidCaptured) return false
-            pidCaptured = true
-            currentPid = value
-            task.pid = value
-            return true
-          }
-          const stdoutFilter = new IncrementalOutputFilter((text) => {
-            if (!closed) onOutput(text, "")
-          }, capturePid)
-          const stderrFilter = new IncrementalOutputFilter((text) => {
-            if (!closed) onOutput("", text)
-          }, capturePid)
-
-          // Overall task deadline starts immediately so the total budget
-          // covers exec-channel startup, not just the stream lifetime.
-          timeoutId = setTimeout(() => {
-            if (closed) return
-            log("daemon", `Background task ${task.id} timed out after ${handleTimeoutMs}ms, force-stopping`)
-            killPid()
-            finalize(124, "SIGKILL", true)
-          }, handleTimeoutMs)
-
-          // On dead clients client.exec may never invoke its callback. Keep a
-          // shorter start guard when the task budget is longer than 30s; the
-          // overall deadline above handles shorter budgets.
-          if (handleTimeoutMs > 30_000) {
-            execStartTimeout = setTimeout(() => {
-              if (closed) return
-              if (!stream) {
-                log("daemon", `Background task ${task.id} exec did not start within 30s, force-stopping (likely dead session)`)
-                onOutput("", "exec did not start within 30s (session may be disconnected)")
-                finalize(124, "SIGKILL", true)
-              }
-            }, 30_000)
-          }
-
-          try {
-            client.exec(wrappedCommand, (err, s) => {
-            if (execStartTimeout) { clearTimeout(execStartTimeout); execStartTimeout = null }
-            if (closed) {
-              // The task was stopped/timed out before the channel arrived.
-              // Close the late channel immediately without publishing output.
-              if (s) { try { s.close() } catch { /* best-effort */ } }
-              return
-            }
-            if (err) {
-              logError("daemon", `Failed to start background task ${task.id}`, err)
-              onOutput("", err.message)
-              finalize(1)
-              return
-            }
-            stream = s
-
-            stream.on("data", (data: Buffer) => {
-              if (closed) return
-              stdoutFilter.write(data)
-            })
-
-            stream.stderr.on("data", (data: Buffer) => {
-              if (closed) return
-              stderrFilter.write(data)
-            })
-
-            stream.on("close", (code?: number, signal?: string) => {
-              if (closed) return
-              stdoutFilter.end()
-              stderrFilter.end()
-              finalize(code ?? 1, signal)
-            })
-
-            stream.on("error", (streamErr) => {
-              if (closed) return
-              onOutput("", streamErr.message)
-              finalize(1)
-            })
-            })
-          } catch (err: any) {
-            if (!closed) {
-              logError("daemon", `Failed to start background task ${task.id}`, err)
-              onOutput("", err instanceof Error ? err.message : String(err))
-              finalize(1)
-            }
-          }
-
-          return {
-            get pid() { return currentPid },
-            stop: () => {
-              if (closed) return
-              killPid()
-              finalize(128 + 15, "SIGTERM")
-            }
-          }
-        }
-      },
+      runner: createDaemonTaskRunner({
+        resolveConnection: (task) => this.resolveTaskConnection(task),
+        acquireSessionActivity: (sessionId) => this.acquireSessionActivity(sessionId),
+        getConnection: (sessionId) => this.gateway.sessions.getConnection(sessionId),
+      }),
     })
     return this.schedulerInstance
+  }
+
+  private ensureCoordination(): DaemonCoordination {
+    if (!this.coordinationInstance) {
+      this.coordinationInstance = new DaemonCoordination({
+        enabled: this.coordinatorEnabled,
+        resolveConnection: (task) => this.resolveTaskConnection(task),
+        identity: {
+          clientId: this.coordinatorClientId,
+          installationId: this.coordinatorInstallationId,
+          operatorLabel: "ssh-tool",
+          sshUser: "unknown",
+          toolVersion: buildInfo.version || "ssh-tool",
+        },
+      })
+    }
+    return this.coordinationInstance
   }
 
   private get scheduler(): SchedulerService {
@@ -817,7 +328,7 @@ export class SSHDaemon {
       // after exclusive daemon ownership has been established.
       this.ensureScheduler()
 
-      this.server = createServer((socket) => this.handleConnection(socket))
+      this.server = createServer((socket) => this.ipcRouter.handleConnection(socket))
       await new Promise<void>((resolve, reject) => {
         this.server!.once("error", reject)
         this.server!.listen(this.pipePath, () => {
@@ -872,8 +383,13 @@ export class SSHDaemon {
   }
 
   async stop(): Promise<void> {
-    if (this.stopping) return
+    if (this.stopPromise) return this.stopPromise
     this.stopping = true
+    this.stopPromise = this.performStop()
+    return this.stopPromise
+  }
+
+  private async performStop(): Promise<void> {
     console.log("[daemon] shutting down...")
     process.off("SIGTERM", this.signalShutdownHandler)
     process.off("SIGINT", this.signalShutdownHandler)
@@ -886,11 +402,7 @@ export class SSHDaemon {
     // that completes after this point would register a session that
     // disconnectAll below never sees; allSettled closes that window so no
     // SSH connection leaks past shutdown.
-    const pendingConnects = Array.from(this.pendingConnects.values())
-    this.pendingConnects.clear()
-    if (pendingConnects.length > 0) {
-      await Promise.allSettled(pendingConnects)
-    }
+    await this.connections.settlePendingConnects()
     // scheduler.dispose() stops any running background-task streams and
     // clears associated timers, so we don't need a separate handle map here.
     try {
@@ -898,19 +410,18 @@ export class SSHDaemon {
     } catch {
       // best-effort shutdown
     }
-    await Promise.allSettled(Array.from(this.coordinatorScopes.values()).map((scope) => scope.dispose()))
-    this.coordinatorScopes.clear()
+    try {
+      await this.coordinationInstance?.dispose()
+    } catch {
+      // coordination cleanup is best-effort during shutdown
+    }
     try {
       await this.gateway.disconnectAll()
     } catch (err) {
       logError("daemon", "Could not disconnect every SSH session during shutdown", err instanceof Error ? err : new Error(String(err)))
     }
     this.forwardManagers.clear()
-    for (const socket of this.sockets) {
-      try { socket.end() } catch {}
-      try { socket.destroy() } catch {}
-    }
-    this.sockets.clear()
+    this.ipcRouter.closeAllSockets()
     if (this.server) {
       await new Promise<void>((resolve) => {
         this.server!.close(() => resolve())
@@ -947,462 +458,84 @@ export class SSHDaemon {
     }
   }
 
-  private requestLane(req: IPCRequest): RequestLane {
-    if (req.action === "exec") return "exec"
-    if (req.action === "transfer") return "transfer"
-    if (req.action === "waitTask" || req.action === "schedule" && !req.params.background) return "wait"
-    if (req.action === "ping" || req.action === "list" || req.action === "queueStatus" ||
-        req.action === "getTaskStatus" || req.action === "getCwd" ||
-        req.action === "cancelTask" || req.action === "dequeueTask" ||
-        req.action === "bgExec" && ["status", "cancel", "list"].includes(req.params.subcommand)) {
-      return "control"
-    }
-    return "light"
-  }
-
-  private laneLimit(lane: RequestLane): number {
-    switch (lane) {
-      case "exec": return this.resourceLimits.maxInflightExec
-      case "transfer": return this.resourceLimits.maxInflightTransfers
-      case "wait": return this.resourceLimits.maxInflightWaits
-      case "control":
-      case "light": return Number.MAX_SAFE_INTEGER
-    }
-  }
-
-  /** Attempt to reserve capacity for one request. On success returns a
-   *  once-only release handle; on overload returns the client-visible error. */
-  private tryAcquireRequest(socket: Socket, req: IPCRequest): { release: () => void } | { error: string } {
-    const state = this.socketRequestStates.get(socket)
-    if (!state || state.closed) return { error: "RESOURCE_LIMIT_EXCEEDED: socket is closed" }
-    const lane = this.requestLane(req)
-    const counter = lane === "control" ? "controlInflight" : "inflight"
-    if (state[counter] >= this.resourceLimits.maxInflightPerSocket) {
-      return { error: "RESOURCE_LIMIT_EXCEEDED: too many concurrent socket requests; retry shortly" }
-    }
-    if (this.inflightByLane[lane] >= this.laneLimit(lane)) {
-      return { error: `RESOURCE_LIMIT_EXCEEDED: too many concurrent ${lane} requests; retry shortly` }
-    }
-    state[counter]++
-    this.inflightByLane[lane]++
-    let released = false
+  private handlePing(req: IPCRequest & { action: "ping" }): IPCResponse {
     return {
-      release: () => {
-        if (released) return
-        released = true
-        state[counter]--
-        this.inflightByLane[lane]--
+      id: req.id,
+      ok: true,
+      data: {
+        uptime: Math.floor((Date.now() - this.startedAt) / 1000),
+        sessionCount: this.gateway.listSessions().length,
+        build: buildInfo,
+        instanceId: this.instanceId,
       },
     }
   }
 
-  /** Write a response only when the socket is still open. Completed requests
-   *  for a socket the client already dropped are silently discarded; the
-   *  request's release() in its finally block still frees lane capacity. */
-  private writeResponse(socket: Socket, resp: IPCResponse): void {
-    const state = this.socketRequestStates.get(socket)
-    if (!state || state.closed || socket.destroyed) return
-    socket.write(encodeMessage(resp))
-  }
-
-  private handleConnection(socket: Socket): void {
-    this.sockets.add(socket)
-    this.socketRequestStates.set(socket, { inflight: 0, controlInflight: 0, closed: false })
-    const parser = new IPCMessageParser()
-
-    socket.on("data", (data) => {
-      try {
-        parser.push(data, (msg) => {
-          const req = msg as IPCRequest
-          const acquired = this.tryAcquireRequest(socket, req)
-          if ("error" in acquired) {
-            this.writeResponse(socket, { id: req.id, ok: false, error: acquired.error })
-            return
-          }
-          void this.handleRequest(socket, req)
-            .catch((err) => {
-              this.writeResponse(socket, { id: req.id, ok: false, error: err.message })
-            })
-            .finally(acquired.release)
-        })
-      } catch (err: any) {
-        // maxRemainderBytes limit exceeded or other parse error.
-        // Send an error response so the client knows why the socket is closing,
-        // then destroy the socket to prevent further malformed input.
-        const errorResp: IPCResponse = {
-          id: "max-remainder",
-          ok: false,
-          error: err.message,
-        }
-        this.writeResponse(socket, errorResp)
-        socket.destroy()
-      }
-    })
-
-    socket.on("error", () => {
-      // client disconnected
-    })
-
-    socket.on("close", () => {
-      const state = this.socketRequestStates.get(socket)
-      if (state) state.closed = true
-      this.sockets.delete(socket)
-      parser.reset()
-    })
-  }
-
-  private async handleRequest(socket: Socket, req: IPCRequest): Promise<void> {
-    log("daemon", `IPC request: ${req.action}`, { id: req.id.slice(0, 8) })
-    let resp: IPCResponse
-
-    switch (req.action) {
-      case "ping":
-        resp = {
-          id: req.id,
-          ok: true,
-          data: {
-            uptime: Math.floor((Date.now() - this.startedAt) / 1000),
-            sessionCount: this.gateway.listSessions().length,
-            build: buildInfo,
-            instanceId: this.instanceId,
-          },
-        }
-        break
-
-      case "connect":
-        resp = await this.handleConnect(req)
-        break
-
-      case "connectJson":
-        resp = await this.handleConnectJson(req)
-        break
-
-      case "exec":
-        resp = await this.handleExec(req)
-        break
-
-      case "disconnect":
-        resp = await this.handleDisconnect(req)
-        break
-
-      case "list":
-        resp = {
-          id: req.id,
-          ok: true,
-          data: this.gateway.listSessions().map((s) => ({
-            id: s.id,
-            name: s.name,
-            status: s.status,
-            hops: s.hops,
-            chainSummary: s.chainSummary,
-            lastActivity: s.lastActivity,
-          })),
-        }
-        break
-
-      case "shutdown":
-        resp = { id: req.id, ok: true, data: { message: "shutting down" } }
-        this.writeResponse(socket, resp)
-        await this.shutdown()
-        return
-
-      case "transfer":
-        resp = await this.handleTransfer(req)
-        break
-
-      case "bgExec":
-        resp = await this.handleBgExec(req)
-        break
-
-      case "portForward":
-        resp = await this.handlePortForward(req)
-        break
-
-      case "submitSchedule":
-        resp = await this.handleSchedule(req, true)
-        break
-
-      case "schedule":
-        resp = await this.handleSchedule(req as any)
-        break
-
-      case "queueStatus":
-        resp = this.handleQueueStatus(req as any)
-        break
-
-      case "waitTask":
-        resp = await this.handleWaitTask(req as any)
-        break
-
-      case "dequeueTask":
-        resp = this.handleDequeueTask(req as any)
-        break
-
-      case "setCwd":
-        resp = await this.handleSetCwd(req as any)
-        break
-
-      case "getCwd":
-        resp = this.handleGetCwd(req as any)
-        break
-
-      case "cancelTask":
-        resp = this.handleCancelTask(req as any)
-        break
-
-      case "getTaskOutput":
-        resp = this.handleGetTaskOutput(req as any)
-        break
-
-      case "getTaskStatus":
-        resp = this.handleGetTaskStatus(req as any)
-        break
-
-      case "cleanupOutputs":
-        resp = this.handleCleanupOutputs(req as any)
-        break
-
-      default:
-        resp = { id: (req as any).id ?? "", ok: false, error: `Unknown action: ${(req as any).action}` }
+  private handleList(req: IPCRequest & { action: "list" }): IPCResponse {
+    return {
+      id: req.id,
+      ok: true,
+      data: this.gateway.listSessions().map((s) => ({
+        id: s.id,
+        name: s.name,
+        status: s.status,
+        hops: s.hops,
+        chainSummary: s.chainSummary,
+        lastActivity: s.lastActivity,
+      })),
     }
+  }
 
-    this.writeResponse(socket, resp)
+  private async handleShutdown(socket: Socket, req: IPCRequest & { action: "shutdown" }): Promise<void> {
+    const expectedInstanceId = req.params?.expectedInstanceId
+    if (typeof expectedInstanceId === "string" && expectedInstanceId.length > 0 && expectedInstanceId !== this.instanceId) {
+      await this.ipcRouter.writeResponseAndFlush(socket, {
+        id: req.id,
+        ok: false,
+        error: `DAEMON_INSTANCE_MISMATCH: shutdown was bound to ${expectedInstanceId}, but this daemon is ${this.instanceId}`,
+      })
+      return
+    }
+    await this.ipcRouter.writeResponseAndFlush(socket, {
+      id: req.id,
+      ok: true,
+      data: {
+        accepted: true,
+        instanceId: this.instanceId,
+        message: "shutdown accepted",
+      },
+    })
+    await this.shutdown()
   }
 
   private async handleConnect(req: IPCRequest & { action: "connect" }): Promise<IPCResponse> {
-    const { configPath } = req.params
-
-    if (this.stopping) {
-      return { id: req.id, ok: false, error: "Daemon is shutting down" }
-    }
-
-    // Read config with mtime-based cache. The cache stores both the raw
-    // content (for cache hits, to skip the readFileSync) and the parsed
-    // object (for the second `JSON.parse` in the hit path, so we go from
-    // 2-3 parses per connect to 1 only on the cold path).
-    const stat = (await import("fs/promises")).stat
-    const statResult = await stat(configPath)
-    const cached = this.configCache.get(configPath)
-    let configHash: string
-    let config: any
-
-    if (cached && cached.mtime === statResult.mtimeMs) {
-      // Hot path: zero reads, zero parses.
-      configHash = cached.hash
-      config = cached.parsed
-    } else {
-      const configContent = readFileSync(configPath, "utf-8")
-      // Parse exactly once, then feed the object to normalizeConfig.
-      const parsed = JSON.parse(configContent)
-      const normalized = normalizeConfig(parsed)
-      configHash = createHash("md5").update(normalized).digest("hex")
-      config = parsed
-      this.configCache.set(configPath, { hash: configHash, mtime: statResult.mtimeMs, content: configContent, parsed })
-    }
-
-    const existing = this.sessionMap.get(configHash)
-    if (existing) {
-      const session = this.gateway.sessions.getSession(existing.sessionId)
-      const connection = this.gateway.sessions.getConnection(existing.sessionId)
-      if (session?.status === "connected" && connection?.isConnected()) {
-        this.gateway.sessions.acquireActivity(existing.sessionId)?.()
-        return { id: req.id, ok: true, data: { sessionId: existing.sessionId, reused: true, configHash } }
-      }
-      this.sessionMap.delete(configHash)
-      if (session) {
-        this.gateway.disconnect(existing.sessionId).catch((err) => log("daemon", `disconnect stale session ${existing.sessionId.slice(0, 8)} failed: ${err.message}`))
-        void this.cleanupSession(existing.sessionId)
-      }
-    }
-
-    if (!config.target?.host || !config.target?.username) {
-      return { id: req.id, ok: false, error: "Config must have target.host and target.username" }
-    }
-
     try {
-      const data = await this.withPendingConnect(configHash, async () => {
-        const session = await this.gateway.connectSimple(
-          buildLegacyConnectConfig(config, `daemon-${config.target.host}`),
-        )
-        this.sessionMap.set(configHash, {
-          sessionId: session.id,
-          configHash,
-          targetHash: targetIdentityHash({ host: config.target.host, port: config.target.port ?? 22, username: config.target.username }),
-        })
-        return { sessionId: session.id, configHash, reused: false }
-      })
+      const scheduler = this.scheduler
+      const data = await this.connections.connectFromConfigFile(req.params.configPath)
+      void scheduler
       return { id: req.id, ok: true, data }
     } catch (err: any) {
-      // Clean up any error sessions created during the failed connection
-      for (const [sid, entry] of this.sessionMap) {
-        const s = this.gateway.sessions.getSession(entry.sessionId)
-        if (s && s.status === "error") {
-          this.gateway.disconnect(entry.sessionId).catch((e) => log("daemon", `disconnect error session ${entry.sessionId.slice(0, 8)} failed: ${e.message}`))
-          void this.cleanupSession(entry.sessionId)
-        }
-      }
-      // Also clean up error sessions not in sessionMap (freshly created ones)
-      for (const s of this.gateway.sessions.getSessionsByStatus("error")) {
-        this.gateway.disconnect(s.id).catch((e) => log("daemon", `disconnect error session ${s.id.slice(0, 8)} failed: ${e.message}`))
-        void this.cleanupSession(s.id)
-      }
-      return { id: req.id, ok: false, error: err.message }
+      return { id: req.id, ok: false, error: err?.message ?? String(err) }
     }
-  }
-
-  /**
-   * Resolve the connection for a scheduled task. If the task's pinned session
-   * is gone or dead (session dropped, or daemon restarted while the task was
-   * queued), rebind to the current healthy session for the same host before
-   * the command starts. The task has not executed yet at this point, so
-   * rebinding cannot duplicate side effects.
-   */
-  private beginCoordinatorTask(task: ScheduledTask): void {
-    if (!this.coordinatorEnabled) return
-    if (task.classification.intent === "inspect" || task.classification.intent === "search") return
-    const connection = this.resolveTaskConnection(task)
-    if (!connection) return
-    const client = connection.getFinalClient()
-    const coordinator = new RemoteCoordinatorClient(new SshExecCoordinatorTransport(client))
-    if (!this.coordinatorRegisteredClients.has(task.hostId)) {
-      this.coordinatorRegisteredClients.add(task.hostId)
-      void coordinator.registerClient({ clientId: this.coordinatorClientId, installationId: this.coordinatorInstallationId, operatorLabel: task.agentName ?? task.agentId, sshUser: "unknown", toolVersion: "ssh-tool" }).catch(() => {})
-    }
-    const scope = new CoordinatorTaskScope(
-      coordinator,
-      {
-        clientId: this.coordinatorClientId,
-        workspace: task.effectiveCwd ?? "/",
-        kind: task.classification.intent === "build" ? "build" : task.classification.intent === "deploy" || task.classification.intent === "server" ? "service" : "write",
-        summary: task.reason ?? task.classification.reason,
-        ttlMs: Math.min(Math.max(task.timeoutMs ?? 120_000, 30_000), 24 * 60 * 60 * 1000),
-        pid: task.pid ?? undefined,
-        source: "ssh-tool",
-      },
-      false,
-    )
-    this.coordinatorScopes.set(task.id, scope)
-    void scope.begin().catch(() => {})
-  }
-
-  private finishCoordinatorTask(task: ScheduledTask): void {
-    const scope = this.coordinatorScopes.get(task.id)
-    if (!scope) return
-    this.coordinatorScopes.delete(task.id)
-    const outcome = task.status === "completed" ? "success" : task.status === "cancelled" ? "cancelled" : "failed"
-    void scope.finish(outcome).catch(() => {})
-  }
-
-  private acquireSessionActivity(sessionId: string): () => void {
-    const release = this.gateway.sessions.acquireActivity(sessionId)
-    if (!release) throw new Error(`Session ${sessionId} is not connected`)
-    return release
-  }
-
-  private sessionEntry(sessionId: string): DaemonSession | undefined {
-    return Array.from(this.sessionMap.values()).find(entry => entry.sessionId === sessionId)
-  }
-
-  private resolveTaskConnection(task: { sessionId: string; hostId: string; connectionKey?: string }) {
-    const direct = this.gateway.sessions.getConnection(task.sessionId)
-    const pinned = task.connectionKey ? this.sessionMap.get(task.connectionKey) : undefined
-    if (direct?.isConnected() && (!task.connectionKey || pinned?.sessionId === task.sessionId)) return direct
-    // Older records lack a configuration binding. Only an unambiguous
-    // target match can be used for those records.
-    const legacyEntries = task.connectionKey ? [] : Array.from(this.sessionMap.values())
-      .filter(entry => entry.targetHash === task.hostId || entry.configHash === task.hostId)
-    const entry = task.connectionKey ? pinned : legacyEntries.length === 1 ? legacyEntries[0] : undefined
-    if (entry) {
-      const rebound = this.gateway.sessions.getConnection(entry.sessionId)
-      if (rebound && rebound.isConnected()) {
-        task.sessionId = entry.sessionId
-        return rebound
-      }
-    }
-    return undefined
-  }
-
-  /**
-   * Deduplicate concurrent connects for the same config hash: the first
-   * caller runs the connection, every concurrent caller awaits the same
-   * in-flight promise (sharing both its success and its failure).
-   */
-  private withPendingConnect(
-    configHash: string,
-    connect: () => Promise<{ sessionId: string; configHash: string; reused: boolean }>,
-  ): Promise<{ sessionId: string; configHash: string; reused: boolean }> {
-    if (this.stopping) {
-      return Promise.reject(new Error("Daemon is shutting down"))
-    }
-    const inflight = this.pendingConnects.get(configHash)
-    if (inflight) return inflight
-    const p = connect().finally(() => {
-      if (this.pendingConnects.get(configHash) === p) {
-        this.pendingConnects.delete(configHash)
-      }
-    })
-    this.pendingConnects.set(configHash, p)
-    return p
   }
 
   private async handleConnectJson(req: IPCRequest & { action: "connectJson" }): Promise<IPCResponse> {
-    const { configJson } = req.params
-
-    if (this.stopping) {
-      return { id: req.id, ok: false, error: "Daemon is shutting down" }
-    }
-
-    const normalized = normalizeConfig(configJson)
-    const configHash = createHash("md5").update(normalized).digest("hex")
-
-    const existing = this.sessionMap.get(configHash)
-    if (existing) {
-      const session = this.gateway.sessions.getSession(existing.sessionId)
-      const connection = this.gateway.sessions.getConnection(existing.sessionId)
-      if (session?.status === "connected" && connection?.isConnected()) {
-        this.gateway.sessions.acquireActivity(existing.sessionId)?.()
-        return { id: req.id, ok: true, data: { sessionId: existing.sessionId, reused: true, configHash } }
-      }
-      this.sessionMap.delete(configHash)
-      if (session) {
-        this.gateway.disconnect(existing.sessionId).catch((err) => log("daemon", `disconnect stale session ${existing.sessionId.slice(0, 8)} failed: ${err.message}`))
-        void this.cleanupSession(existing.sessionId)
-      }
-    }
-
-    // Parse config and connect
-    const config = JSON.parse(configJson)
-    if (!config.target?.host || !config.target?.username) {
-      return { id: req.id, ok: false, error: "Config must have target.host and target.username" }
-    }
-
     try {
-      const data = await this.withPendingConnect(configHash, async () => {
-        const session = await this.gateway.connectSimple(
-          buildLegacyConnectConfig(config, `daemon-${config.target.host}`),
-        )
-        this.sessionMap.set(configHash, {
-          sessionId: session.id,
-          configHash,
-          targetHash: targetIdentityHash({ host: config.target.host, port: config.target.port ?? 22, username: config.target.username }),
-        })
-        return { sessionId: session.id, configHash, reused: false }
-      })
+      const scheduler = this.scheduler
+      const data = await this.connections.connectFromConfigJson(req.params.configJson)
+      void scheduler
       return { id: req.id, ok: true, data }
     } catch (err: any) {
-      for (const [sid, entry] of this.sessionMap) {
-        const s = this.gateway.sessions.getSession(entry.sessionId)
-        if (s && s.status === "error") {
-          this.gateway.disconnect(entry.sessionId).catch((e) => log("daemon", `disconnect error session ${entry.sessionId.slice(0, 8)} failed: ${e.message}`))
-          void this.cleanupSession(entry.sessionId)
-        }
-      }
-      for (const s of this.gateway.sessions.getSessionsByStatus("error")) {
-        this.gateway.disconnect(s.id).catch((e) => log("daemon", `disconnect error session ${s.id.slice(0, 8)} failed: ${e.message}`))
-        void this.cleanupSession(s.id)
-      }
-      return { id: req.id, ok: false, error: err.message }
+      return { id: req.id, ok: false, error: err?.message ?? String(err) }
     }
+  }
+
+  private resolveTaskConnection(task: { sessionId: string; hostId: string; connectionKey?: string }) {
+    return this.connections.resolveTaskConnection(task)
+  }
+
+  private isTaskConnectionReady(task: ScheduledTask): boolean {
+    return this.connections.isTaskConnectionReady(task)
   }
 
   private async handleExec(req: IPCRequest & { action: "exec" }): Promise<IPCResponse> {
@@ -1421,6 +554,7 @@ export class SSHDaemon {
       this.directTasks ??= new ExecTaskManager({ scheduler: this.scheduler })
       const { promise } = this.directTasks.start(client, command, {
         host: hostId,
+        hostname: this.sessionEntry(sessionId)?.hostname ?? connection.getHostId?.(),
         profileKey: hostId,
         sessionId,
         sessionKey: connection.getHostId(),
@@ -1437,7 +571,7 @@ export class SSHDaemon {
     }
   }
 
-  private async handleSchedule(req: { id: string; params: ScheduleRequest }, submitOnly = false): Promise<IPCResponse> {
+  private async handleSchedule(req: IPCRequest & { action: "schedule" | "submitSchedule" }, submitOnly = false): Promise<IPCResponse> {
     try {
       const entry = this.sessionEntry(req.params.sessionId)
       const prior = !entry && req.params.id ? this.scheduler.getTask(req.params.id) : undefined
@@ -1445,7 +579,17 @@ export class SSHDaemon {
         return { id: req.id, ok: false, error: `Session ${req.params.sessionId} not found` }
       }
       const hostId = entry?.targetHash ?? prior?.hostId
-      const params = hostId ? { ...req.params, host: { ...req.params.host, id: hostId, profileKey: hostId } } : req.params
+      const boundHostname = entry?.hostname ?? (entry ? req.params.host.targetHost : undefined)
+      const params = (hostId || boundHostname)
+        ? {
+          ...req.params,
+          host: {
+            ...req.params.host,
+            ...(hostId ? { id: hostId, profileKey: hostId } : {}),
+            ...(boundHostname ? { targetHost: boundHostname } : {}),
+          },
+        }
+        : req.params
       const decision = this.scheduler.schedule(params, entry?.configHash ?? prior?.connectionKey)
       if (!submitOnly && decision.action === "run_now" && decision.taskId && !req.params.background) {
         const outcome = await this.waitForScheduleResult(decision.taskId, req.params.timeoutMs ?? 120_000)
@@ -1466,18 +610,51 @@ export class SSHDaemon {
           status: task.status,
           reason: `Command is still ${task.status}; use ssh_exec_status with task_id=${taskId}.`,
           waitTimedOut: true,
+          ...(task.coordination ? {
+            coordination: task.coordination,
+            preExecution: { state: "pending", coordination: task.coordination },
+          } : {}),
         }
       }
       const output = this.scheduler.getTaskOutput(taskId, "tail")
+      const coordination = task.coordination
+      if (coordination?.state === "needs_confirmation") {
+        const reason = coordination.summary ?? task.decisionReason ?? "Coordination conflict requires confirmation."
+        return {
+          action: "needs_confirmation",
+          status: task.status,
+          reason,
+          recommendedNextStep: "Review the conflict summary with the user, then retry with force=true. The command was not executed.",
+          coordination,
+          conflicts: coordination.conflicts ?? [],
+          preExecution: { state: "needs_confirmation", coordination, summary: reason },
+          result: {
+            ...output,
+            code: scheduleResultExitCode(task),
+            status: task.status,
+            signal: task.signal ?? undefined,
+            coordination,
+          },
+        }
+      }
+      const preExecution = coordination
+        ? {
+          state: coordination.coordinationUnavailable ? "degraded" as const : "allowed" as const,
+          coordination,
+          ...(coordination.warning ? { summary: coordination.warning } : {}),
+        }
+        : undefined
       return {
         status: task.status,
         reason: task.decisionReason,
         persistenceError: task.persistenceError,
+        ...(coordination ? { coordination, preExecution } : {}),
         result: {
           ...output,
           code: scheduleResultExitCode(task),
           status: task.status,
           signal: task.signal ?? undefined,
+          ...(coordination ? { coordination } : {}),
         },
       }
     } catch (err: any) {
@@ -1490,16 +667,16 @@ export class SSHDaemon {
     }
   }
 
-  private handleQueueStatus(req: { id: string; params: { agent?: AgentIdentity; hostId?: string; limit?: number } }): IPCResponse {
+  private handleQueueStatus(req: IPCRequest & { action: "queueStatus" }): IPCResponse {
     try {
-      const status = this.scheduler.queueStatus(req.params.hostId, req.params.limit, req.params.agent?.id)
+      const status = this.scheduler.queueStatus(req.params.hostId, req.params.limit, req.params.agent?.id, req.params.hostname)
       return { id: req.id, ok: true, data: status }
     } catch (err: any) {
       return { id: req.id, ok: false, error: err.message }
     }
   }
 
-  private async handleWaitTask(req: { id: string; params: { taskId: string; timeoutMs?: number; scheduleResult?: boolean } }): Promise<IPCResponse> {
+  private async handleWaitTask(req: IPCRequest & { action: "waitTask" }): Promise<IPCResponse> {
     try {
       if (req.params.scheduleResult) {
         const outcome = await this.waitForScheduleResult(req.params.taskId, req.params.timeoutMs)
@@ -1512,7 +689,7 @@ export class SSHDaemon {
     }
   }
 
-  private handleDequeueTask(req: { id: string; params: { taskId: string; agent?: AgentIdentity } }): IPCResponse {
+  private handleDequeueTask(req: IPCRequest & { action: "dequeueTask" }): IPCResponse {
     try {
       this.assertTaskOwner(req.params.taskId, req.params.agent)
       const success = this.scheduler.dequeueTask(req.params.taskId)
@@ -1523,7 +700,7 @@ export class SSHDaemon {
     }
   }
 
-  private async handleSetCwd(req: { id: string; params: { agent: AgentIdentity; host: HostIdentity; cwd: string; sessionId: string } }): Promise<IPCResponse> {
+  private async handleSetCwd(req: IPCRequest & { action: "setCwd" }): Promise<IPCResponse> {
     let release: (() => void) | undefined
     try {
       const connection = this.gateway.sessions.getConnection(req.params.sessionId)
@@ -1555,7 +732,7 @@ export class SSHDaemon {
     }
   }
 
-  private handleGetCwd(req: { id: string; params: { agent: AgentIdentity; host: HostIdentity } }): IPCResponse {
+  private handleGetCwd(req: IPCRequest & { action: "getCwd" }): IPCResponse {
     try {
       const state = this.scheduler.getCwdState(req.params.agent.id, req.params.host.id)
       return {
@@ -1577,14 +754,14 @@ export class SSHDaemon {
 
   // Unix IPC is private to the same uid. Agent IDs scope cooperative MCP
   // callers; an agent ID supplied over IPC is not OS authentication.
-  private assertTaskOwner(taskId: string, agent?: AgentIdentity): void {
+  private assertTaskOwner(taskId: string, agent?: { id?: string }): void {
     if (agent === undefined) return // Existing same-uid CLI administration.
     if (!agent?.id || this.scheduler.getTask(taskId)?.agentId !== agent.id) {
       throw new Error("Task does not belong to the requesting agent.")
     }
   }
 
-  private handleCancelTask(req: { id: string; params: { taskId: string; agent?: AgentIdentity } }): IPCResponse {
+  private handleCancelTask(req: IPCRequest & { action: "cancelTask" }): IPCResponse {
     try {
       this.assertTaskOwner(req.params.taskId, req.params.agent)
       const cancelled = this.scheduler.cancelTask(req.params.taskId)
@@ -1622,7 +799,7 @@ export class SSHDaemon {
     }
   }
 
-  private handleGetTaskOutput(req: { id: string; params: { taskId: string; mode?: string } }): IPCResponse {
+  private handleGetTaskOutput(req: IPCRequest & { action: "getTaskOutput" }): IPCResponse {
     try {
       const result = this.getIpcSafeTaskOutput(req.params.taskId, req.params.mode)
       return { id: req.id, ok: true, data: result }
@@ -1631,7 +808,7 @@ export class SSHDaemon {
     }
   }
 
-  private handleGetTaskStatus(req: { id: string; params: { taskId: string } }): IPCResponse {
+  private handleGetTaskStatus(req: IPCRequest & { action: "getTaskStatus" }): IPCResponse {
     try {
       const task = this.scheduler.getTask(req.params.taskId)
       if (!task) return { id: req.id, ok: false, error: `Task ${req.params.taskId} not found` }
@@ -1641,7 +818,7 @@ export class SSHDaemon {
     }
   }
 
-  private handleCleanupOutputs(req: { id: string; params: Record<string, never> }): IPCResponse {
+  private handleCleanupOutputs(req: IPCRequest & { action: "cleanupOutputs" }): IPCResponse {
     try {
       const result = this.scheduler.cleanupOutputs()
       return { id: req.id, ok: true, data: result }
@@ -1668,6 +845,7 @@ export class SSHDaemon {
 
   private async handleTransfer(req: IPCRequest & { action: "transfer" }): Promise<IPCResponse> {
     const { sessionId, action, localPath, remotePath, options } = req.params
+    const deadline = options?.timeout !== undefined ? new TransferDeadline(options.timeout) : undefined
     const connection = this.gateway.sessions.getConnection(sessionId)
     if (!connection) {
       return { id: req.id, ok: false, error: `Session ${sessionId} not found` }
@@ -1690,18 +868,48 @@ export class SSHDaemon {
       release = this.acquireSessionActivity(sessionId)
       const client = connection.getFinalClient()
       const transferOptions = { ...(options ?? {}), sessionKey: options?.sessionKey ?? connection.getHostId() }
-      let result
-      switch (action) {
-        case "upload":
-          result = await upload(client, localPath, remotePath, transferOptions)
-          break
-        case "download":
-          result = await download(client, remotePath, localPath, transferOptions)
-          break
-        default:
-          return { id: req.id, ok: false, error: `Unknown transfer action: ${action}` }
+      if (action !== "upload" && action !== "download") {
+        return { id: req.id, ok: false, error: `Unknown transfer action: ${action}` }
       }
-      return { id: req.id, ok: true, data: result }
+      const entry = this.sessionEntry(sessionId)
+      const governance = await this.ensureCoordination().coordinateTransfer({
+        client,
+        sessionKey: transferOptions.sessionKey,
+        registrationKey: entry?.targetHash ?? connection.getHostId?.() ?? sessionId,
+        direction: action,
+        remotePath,
+        force: options?.force === true,
+        timeoutMs: options?.timeout,
+        budget: deadline,
+        execute: (remainingMs) => {
+          const effectiveOptions = remainingMs !== undefined
+            ? { ...transferOptions, timeout: remainingMs }
+            : transferOptions
+          return action === "upload"
+            ? upload(client, localPath, remotePath, effectiveOptions)
+            : download(client, remotePath, localPath, effectiveOptions)
+        },
+      })
+      if (governance.status === "needs_confirmation") {
+        return {
+          id: req.id,
+          ok: true,
+          data: {
+            success: false,
+            action: "needs_confirmation",
+            path: remotePath,
+            requestedPath: remotePath,
+            size: 0,
+            duration: 0,
+            error: governance.reason,
+            reason: governance.reason,
+            summary: governance.summary,
+            coordination: governance.coordination,
+            conflicts: governance.conflicts ?? governance.coordination.conflicts ?? [],
+          },
+        }
+      }
+      return { id: req.id, ok: true, data: governance.result }
     } catch (err: any) {
       if (!connection.isConnected()) await this.cleanupDisconnectedSession(sessionId)
       return { id: req.id, ok: false, error: err.message }
@@ -1738,7 +946,7 @@ export class SSHDaemon {
           const hId = entry?.targetHash ?? entry?.configHash ?? sessionId.slice(0, 16)
           const decision = this.scheduler.schedule({
             agent: { id: "daemon-bgexec", clientType: "cli" },
-            host: { id: hId, profileKey: hId, targetHost: "unknown", targetUser: "unknown", displayName: "bgexec" },
+            host: { id: hId, profileKey: hId, targetHost: entry?.hostname ?? "unknown", targetUser: "unknown", displayName: "bgexec" },
             sessionId,
             command,
             background: true,
@@ -1852,6 +1060,16 @@ export class SSHDaemon {
         this.cleanupSession(session.id)
       }
     }
+  }
+
+  private acquireSessionActivity(sessionId: string): () => void {
+    const release = this.gateway.sessions.acquireActivity(sessionId)
+    if (!release) throw new Error(`Session ${sessionId} is not connected`)
+    return release
+  }
+
+  private sessionEntry(sessionId: string): DaemonSession | undefined {
+    return Array.from(this.sessionMap.values()).find(entry => entry.sessionId === sessionId)
   }
 
   private async cleanupDisconnectedSession(sessionId: string): Promise<void> {
@@ -2167,6 +1385,7 @@ Options:
   --idle-timeout <seconds>  Idle timeout in seconds (default: 600)
   --pipe <path>             IPC pipe/socket path (default: auto)
   SSH_TOOL_ENABLE_COORDINATOR=1  Opt in to remote coordination (default: disabled)
+  SSH_TOOL_COORDINATION_TIMEOUT_MS  Bounded pre-execution coordination wait (default: 3000)
   --help, -h                Show this help
 `)
     process.exit(0)

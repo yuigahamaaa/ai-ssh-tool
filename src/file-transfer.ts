@@ -24,6 +24,7 @@ import {
   TransferDeadline, TransferOutcomeUnknownError, bestEffort, checkOverwrite, confirmedSftpFailure,
   publishLocal, publishRemote, removeLocal, removeLocalTree, stagingPath, type PathState, type Target,
 } from "./transfer-publication.js"
+import type { CoordinationMetadata } from "./coordinator/task-scope.js"
 
 const DEFAULT_FILE_TRANSFER_TIMEOUT_MS = 2 * 60 * 1000
 const DEFAULT_FOLDER_TRANSFER_TIMEOUT_MS = 5 * 60 * 1000
@@ -68,6 +69,8 @@ export interface TransferResult {
   duration: number
   error?: string
   outcome?: "unknown"
+  /** Optional remote coordination outcome attached when coordination is enabled. */
+  coordination?: CoordinationMetadata
 }
 
 export interface FolderTransferOptions {
@@ -92,6 +95,8 @@ export interface FolderTransferOptions {
   sourceEncoding?: "auto" | "utf8" | "gbk" | "latin1"
   /** 远端方言缓存键（user@host:port），用于选择远端 shell 方言与推断换行符。 */
   sessionKey?: string
+  /** Confirmation override for remote coordination conflicts. */
+  force?: boolean
 }
 
 export type OverwriteStrategy = boolean | "ask" | "skip" | "overwrite" | "rename" | "backup"

@@ -12,36 +12,71 @@ export function encodePS(script: string): string {
 }
 
 const utf8Console = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)"
+const statusSuffix = 'if (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }'
+// Windows PowerShell 5.1 as an SSH login shell returns 1 for a child
+// powershell.exe exiting 7 unless the login shell itself is told to exit with
+// $LASTEXITCODE. Keep this suffix on the outer command line for both wrappers.
+const loginShellExitSuffix = "; exit $LASTEXITCODE"
+const powershellPrefix = "powershell -NoLogo -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand"
+
+/** Build the inner PowerShell script shared by foreground and background exec. */
+function buildInnerScript(
+  command: string,
+  opts: { cwd?: string; env?: Record<string, string> } | undefined,
+  includePid: boolean,
+): string {
+  // Suppress PowerShell module auto-loading progress (CLIXML) so stderr
+  // carries only the command's own business output, for both foreground and
+  // background execution.
+  const lines = ["$ProgressPreference = 'SilentlyContinue'", utf8Console]
+  if (includePid) lines.push('[Console]::Error.WriteLine("SSH_TOOL_PID:$PID")')
+  if (opts?.cwd) lines.push(`Set-Location -LiteralPath ${psQuote(opts.cwd)} -ErrorAction Stop`)
+  if (opts?.env) {
+    for (const [k, v] of Object.entries(opts.env)) {
+      lines.push(`$env:${assertEnvName(k)} = ${psQuote(v)}`)
+    }
+  }
+  // Evaluate status inside the same script as the user's last statement.
+  // In Windows PowerShell an Invoke-Expression boundary can reset $?.
+  lines.push(`Invoke-Expression -Command ${psQuote(`${command}\n${statusSuffix}`)}`)
+  return lines.join("\n")
+}
 
 export const powershellDialect: DialectSpec = {
   kind: "powershell",
 
   buildExec(command, opts) {
-    const lines = [utf8Console]
-    lines.push('[Console]::Error.WriteLine("SSH_TOOL_PID:$PID")')
-    if (opts?.cwd) lines.push(`Set-Location -LiteralPath ${psQuote(opts.cwd)} -ErrorAction Stop`)
-    if (opts?.env) {
-      for (const [k, v] of Object.entries(opts.env)) {
-        lines.push(`$env:${assertEnvName(k)} = ${psQuote(v)}`)
-      }
-    }
-    // Evaluate status inside the same script as the user's last statement.
-    // In Windows PowerShell an Invoke-Expression boundary can reset $?.
-    const status = 'if (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }'
-    lines.push(`Invoke-Expression -Command ${psQuote(`${command}\n${status}`)}`)
-    return `powershell -NoLogo -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand ${encodePS(lines.join("\n"))}`
+    const inner = buildInnerScript(command, opts, true)
+    return `${powershellPrefix} ${encodePS(inner)}${loginShellExitSuffix}`
   },
 
   buildBackground(command, opts) {
-    const inner: string[] = []
-    if (opts?.cwd) inner.push(`Set-Location -LiteralPath ${psQuote(opts.cwd)} -ErrorAction Stop`)
-    inner.push(`Invoke-Expression -Command ${psQuote(command)}`)
-    const innerEncoded = encodePS(inner.join("\n"))
-    // -ArgumentList 各项单引号包裹；Base64 无空格/引号，无二次拆词风险。
-    const outer =
-      `$p = Start-Process -FilePath "powershell" -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','${innerEncoded}' -WindowStyle Hidden -PassThru -ErrorAction Stop; ` +
-      '[Console]::Error.WriteLine("SSH_TOOL_PID:" + $p.Id); $p.WaitForExit(); exit $p.ExitCode'
-    return `powershell -NoLogo -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand ${encodePS(outer)}`
+    const inner = buildInnerScript(command, opts, false)
+    const innerEncoded = encodePS(inner)
+    // Use ProcessStartInfo so stdout/stderr are drained concurrently without
+    // Start-Process/Temp files. RedirectStandardInput is closed so a
+    // background command cannot inherit and block on the SSH channel stdin.
+    const outer = [
+      `$psi = [System.Diagnostics.ProcessStartInfo]::new()`,
+      `$psi.FileName = 'powershell'`,
+      `$psi.Arguments = ${psQuote(`-NoLogo -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand ${innerEncoded}`)}`,
+      `$psi.UseShellExecute = $false`,
+      `$psi.CreateNoWindow = $true`,
+      `$psi.RedirectStandardOutput = $true`,
+      `$psi.RedirectStandardError = $true`,
+      `$psi.RedirectStandardInput = $true`,
+      `$p = [System.Diagnostics.Process]::new()`,
+      `$p.StartInfo = $psi`,
+      `[void]$p.Start()`,
+      `$p.StandardInput.Close()`,
+      `[Console]::Error.WriteLine("SSH_TOOL_PID:" + $p.Id)`,
+      `$stdoutTask = $p.StandardOutput.BaseStream.CopyToAsync([Console]::OpenStandardOutput())`,
+      `$stderrTask = $p.StandardError.BaseStream.CopyToAsync([Console]::OpenStandardError())`,
+      `$p.WaitForExit()`,
+      `[System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($stdoutTask, $stderrTask))`,
+      `exit $p.ExitCode`,
+    ].join("\n")
+    return `${powershellPrefix} ${encodePS(outer)}${loginShellExitSuffix}`
   },
 
   buildKill(pid, opts) {
@@ -60,7 +95,7 @@ export const powershellDialect: DialectSpec = {
       : "(Get-Location).Path"
   },
 
-  isValidAbsPath(path) {
+  isValidAbsPath(path: string) {
     return /^[A-Za-z]:[\\/]/.test(path) || path.startsWith("\\\\")
   },
 

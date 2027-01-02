@@ -93,6 +93,13 @@ export async function handleDaemonStop(): Promise<void> {
     const resp = await client.shutdown()
     if (resp.ok) {
       console.log("Daemon stopped.")
+      const data = resp.data as { accepted?: boolean; replacementInstanceId?: string; message?: string }
+      if (data?.accepted === false) {
+        console.error("[ssh-exec] shutdown request was not acknowledged, but the original daemon instance is no longer running.")
+      }
+      if (data?.replacementInstanceId) {
+        console.error(`[ssh-exec] a different daemon instance is now running (${data.replacementInstanceId}); it was not stopped.`)
+      }
     } else {
       console.error(`Failed to stop daemon: ${(resp as any).error}`)
       process.exitCode = 1

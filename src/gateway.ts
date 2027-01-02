@@ -11,7 +11,17 @@
 import { SSHSessionManager } from "./session-manager.js"
 import { ProfileManager } from "./profile-manager.js"
 import { createRemoteTools, type RemoteTools } from "./remote-tools.js"
-import { detectAndCache } from "./remote-dialect/index.js"
+import {
+  detectAndCache,
+  createSessionDialectToken,
+  disposeSessionDialectToken,
+  getSessionDialect,
+  isSessionDialectTokenActive,
+  releaseSessionDialect,
+  tryBindSessionDialect,
+  type SessionDialectToken,
+} from "./remote-dialect/index.js"
+import { hostIdOf } from "./remote-dialect/cache.js"
 import { log } from "./logger.js"
 import type {
   ConnectionOptions,
@@ -27,6 +37,7 @@ export class SSHGateway {
   readonly sessions: SSHSessionManager
   readonly profiles: ProfileManager
   private activeTools = new Map<string, RemoteTools>()
+  private dialectProbes = new Map<string, Promise<void>>()
   private config: SSHGatewayPluginConfig
 
   constructor(config?: SSHGatewayPluginConfig) {
@@ -41,9 +52,10 @@ export class SSHGateway {
       defaultTerminalSize: config?.defaultTerminalSize,
     })
 
-    // Clean up tools when sessions disconnect
+    // Clean up tools and session-bound dialect holds when sessions disconnect
     this.sessions.on("session-event", (event) => {
       if (event.type === "disconnected" || event.type === "error") {
+        releaseSessionDialect(event.sessionId)
         const tools = this.activeTools.get(event.sessionId)
         if (tools) {
           tools.dispose()
@@ -79,20 +91,86 @@ export class SSHGateway {
     return session
   }
 
-  /** 连接成功后探测远端 shell 方言（best-effort，失败静默回退 posix，不阻塞连接）。 */
-  private async probeRemoteDialect(session: SSHSession): Promise<void> {
-    const release = this.sessions.acquireActivity(session.id)
-    if (!release) return
+  /** 连接成功后绑定远端 shell 方言到该 SSH 会话生命周期。 */
+  private probeRemoteDialect(session: SSHSession): Promise<void> {
+    if (!this.isSessionHealthy(session.id)) {
+      releaseSessionDialect(session.id)
+      return Promise.resolve()
+    }
+    // Reusing an already-bound healthy session must not start another probe
+    // or add a second hold.
+    if (getSessionDialect(session.id)) return Promise.resolve()
+    const inflight = this.dialectProbes.get(session.id)
+    if (inflight) return inflight
+    const probe = this.runDialectProbe(session).finally(() => {
+      if (this.dialectProbes.get(session.id) === probe) {
+        this.dialectProbes.delete(session.id)
+      }
+    })
+    this.dialectProbes.set(session.id, probe)
+    return probe
+  }
+
+  private isSessionHealthy(sessionId: string, connection?: ReturnType<SSHSessionManager["getConnection"]>): boolean {
+    const session = this.sessions.getSession(sessionId)
+    if (!session || session.status !== "connected") return false
+    const current = this.sessions.getConnection(sessionId)
+    if (!current || !current.isConnected()) return false
+    // A probe belongs to the captured connection instance; a replacement
+    // connection registered under the same session id must invalidate it.
+    return !connection || current === connection
+  }
+
+  private async runDialectProbe(session: SSHSession): Promise<void> {
+    let release: (() => void) | undefined
+    let token: SessionDialectToken | undefined
     try {
+      release = this.sessions.acquireActivity(session.id)
+      if (!release) {
+        releaseSessionDialect(session.id)
+        return
+      }
       const connection = this.sessions.getConnection(session.id)
-      if (!connection || !connection.isConnected()) return
+      if (!connection || !this.isSessionHealthy(session.id, connection)) {
+        releaseSessionDialect(session.id)
+        return
+      }
+      if (getSessionDialect(session.id)) return
+      token = createSessionDialectToken(session.id)
       const host = connection.getFinalHost()
-      await detectAndCache(connection.getFinalClient(), host.host, host.port, host.auth.username)
+      const hostId = typeof connection.getHostId === "function"
+        ? connection.getHostId()
+        : hostIdOf(host.host, host.port, host.auth.username)
+      const isActive = () =>
+        isSessionDialectTokenActive(token!) && this.isSessionHealthy(session.id, connection)
+      const detected = await detectAndCache(
+        connection.getFinalClient(),
+        host.host,
+        host.port,
+        host.auth.username,
+        { isActive },
+      )
+      // A disconnect, explicit release, cache clear, or connection replacement
+      // while probing must not leave or restore a ghost hold.
+      if (!isActive()) {
+        if (isSessionDialectTokenActive(token)) releaseSessionDialect(session.id)
+        return
+      }
+      tryBindSessionDialect(session.id, hostId, detected, token)
     } catch (err) {
+      if (!token || isSessionDialectTokenActive(token)) {
+        releaseSessionDialect(session.id)
+      }
       log("gateway", `dialect probe failed for session ${session.id.slice(0, 8)}: ${(err as Error).message}`)
     } finally {
-      release()
+      if (token) disposeSessionDialectToken(token)
+      release?.()
     }
+  }
+
+  /** Explicitly release a session's bound dialect without disconnecting. */
+  releaseSessionDialect(sessionId: string): boolean {
+    return releaseSessionDialect(sessionId)
   }
 
   /** Connect using a simple inline config (convenience for direct / single-hop) */
@@ -177,7 +255,7 @@ export class SSHGateway {
     try {
       const client = connection.getFinalClient()
       const tools = await createRemoteTools(
-        { sessionId, client, cwd: `~`, sessionKey: connection.getHostId() },
+        { sessionId, client, cwd: `~`, sessionKey: sessionId },
         this.config.securityPolicy,
       )
       if (this.sessions.getSession(sessionId)?.status !== "connected") {
@@ -193,6 +271,7 @@ export class SSHGateway {
 
   /** Disconnect a session and clean up its tools */
   async disconnect(sessionId: string): Promise<void> {
+    releaseSessionDialect(sessionId)
     const tools = this.activeTools.get(sessionId)
     if (tools) {
       tools.dispose()
@@ -203,6 +282,9 @@ export class SSHGateway {
 
   /** Disconnect all sessions */
   async disconnectAll(): Promise<void> {
+    for (const session of this.sessions.listSessions()) {
+      releaseSessionDialect(session.id)
+    }
     for (const [, tools] of this.activeTools) {
       tools.dispose()
     }

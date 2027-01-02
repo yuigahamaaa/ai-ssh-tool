@@ -1,5 +1,5 @@
 import { shellQuote } from "./shell-quote.js"
-import { psQuote } from "./remote-dialect/powershell.js"
+import { encodePS, psQuote } from "./remote-dialect/powershell.js"
 import type { DialectKind } from "./remote-dialect/types.js"
 import type { DirEntry, RemoteFileStat } from "./remote-fs.js"
 
@@ -9,6 +9,14 @@ export type RemoteFileType = "file" | "directory" | "symlink" | "other"
 export interface BuildCommandOptions {
   kind?: DialectKind
   strict?: boolean
+}
+
+/** Wrap a PowerShell script for the detected shell: direct script for powershell, encoded invocation for cmd. */
+function shellScript(script: string, kind: DialectKind): string {
+  if (kind === "cmd") {
+    return `powershell -NoLogo -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand ${encodePS(script)}`
+  }
+  return script
 }
 
 export interface ReadFileMetadata {
@@ -74,10 +82,12 @@ export const MAX_READ_FILE_BYTES = 1024 * 1024
 export const DEFAULT_MAX_RESULTS = 1000
 
 export function buildReadFileMetadataCommand(path: string, opts?: BuildCommandOptions): string {
-  if (opts?.kind === "powershell") {
+  if (opts?.kind === "powershell" || opts?.kind === "cmd") {
+    const kind = opts.kind
     const q = psQuote(path)
     const outFmt = '"size_bytes=$size`ntotal_lines=$lines`nbinary_detected=false`nencoding=utf-8"'
-    return `$i=Get-Item -LiteralPath ${q} -ErrorAction SilentlyContinue; $size=if($i){$i.Length}else{0}; $lines=(Get-Content -LiteralPath ${q} -ErrorAction SilentlyContinue | Measure-Object -Line).Lines; ${outFmt}`
+    const script = `try { $i=Get-Item -LiteralPath ${q} -Force -ErrorAction Stop; $size=$i.Length; $lines=@(Get-Content -LiteralPath ${q} -Encoding UTF8 -ErrorAction Stop).Count } catch { if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { $size=0; $lines=0 } else { [Console]::Error.WriteLine($_.Exception.Message); exit 1 } }; ${outFmt}`
+    return shellScript(script, kind)
   }
   const q = shellQuote(path)
   return [
@@ -92,10 +102,12 @@ export function buildReadFileContentCommand(path: string, offset = 0, limit = DE
   const startLine = Math.max(0, Math.floor(offset)) + 1
   const lineLimit = Math.max(1, Math.floor(limit))
   const endLine = startLine + lineLimit - 1
-  if (opts?.kind === "powershell") {
+  if (opts?.kind === "powershell" || opts?.kind === "cmd") {
+    const kind = opts.kind
     const q = psQuote(path)
     const joinFmt = '"`n"'
-    return `$lines=@(Get-Content -LiteralPath ${q} -Encoding UTF8); if($lines.Count -ge ${startLine}){ $lines[(${startLine}-1)..([Math]::Min(${endLine},$lines.Count)-1)] -join ${joinFmt} }`
+    const script = `$lines=@(Get-Content -LiteralPath ${q} -Encoding UTF8 -ErrorAction SilentlyContinue); if($lines.Count -ge ${startLine}){ $lines[(${startLine}-1)..([Math]::Min(${endLine},$lines.Count)-1)] -join ${joinFmt} }`
+    return shellScript(script, kind)
   }
   if (opts?.strict) {
     return `sed -n '${startLine},${endLine}p' ${shellQuote(path)} | dd bs=1 count=${MAX_READ_FILE_BYTES + 1} 2>/dev/null`
@@ -116,6 +128,15 @@ export function parseReadFileMetadata(raw: string): ReadFileMetadata {
     binaryDetected: values.get("binary_detected") === "true",
     encoding: values.get("encoding") || "utf-8",
   }
+}
+
+/** Cap a string to at most maxBytes of UTF-8 without splitting a code point. */
+function truncateUtf8Prefix(value: string, maxBytes: number): string {
+  const buf = Buffer.from(value, "utf8")
+  if (buf.length <= maxBytes) return value
+  let end = Math.max(0, maxBytes)
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end--
+  return buf.subarray(0, end).toString("utf8")
 }
 
 export function formatReadFileResult(params: {
@@ -146,7 +167,7 @@ export function formatReadFileResult(params: {
   const rawContent = params.rawContent ?? ""
   const contentBytes = Buffer.byteLength(rawContent)
   const cappedContent = contentBytes > MAX_READ_FILE_BYTES
-    ? rawContent.slice(0, MAX_READ_FILE_BYTES)
+    ? truncateUtf8Prefix(rawContent, MAX_READ_FILE_BYTES)
     : rawContent
   const lines = cappedContent.split("\n")
   if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop()
@@ -172,11 +193,13 @@ export function formatReadFileResult(params: {
 }
 
 export function buildListDirCommand(path: string, showHidden = false, opts?: BuildCommandOptions): string {
-  if (opts?.kind === "powershell") {
+  if (opts?.kind === "powershell" || opts?.kind === "cmd") {
+    const kind = opts.kind
     const q = psQuote(path)
     const fmt = '"{0}`t{1}`t{2}`t{3}`t{4}`t{5}"'
     const hiddenFilter = showHidden ? "" : " | Where-Object { -not $_.Name.StartsWith('.') }"
-    return `Get-ChildItem -LiteralPath ${q} -Force -ErrorAction SilentlyContinue${hiddenFilter} | ForEach-Object { $t=if($_.PSIsContainer){'d'}else{'f'}; $mt=[int][double]$_.LastWriteTime.ToUniversalTime().Subtract([datetime]'1970-01-01').TotalSeconds; ${fmt} -f $_.Name,$t,$_.Length,'0',$mt,$_.FullName }`
+    const script = `$root=Get-Item -LiteralPath ${q} -Force -ErrorAction SilentlyContinue; if(-not $root){[Console]::Error.WriteLine('Path not found');exit 1}; try { Get-ChildItem -LiteralPath ${q} -Force -ErrorAction Stop${hiddenFilter} | ForEach-Object { $t=if($_.PSIsContainer){'d'}else{'f'}; $size=if($_.PSIsContainer){0}else{$_.Length}; $mt=[int][double]$_.LastWriteTime.ToUniversalTime().Subtract([datetime]'1970-01-01').TotalSeconds; ${fmt} -f $_.Name,$t,$size,'0',$mt,$_.FullName } } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`
+    return shellScript(script, kind)
   }
   const hiddenFilter = showHidden ? "" : " ! -name '.*'"
   return `find ${shellQuote(path)} -maxdepth 1 -mindepth 1${hiddenFilter} -printf '%f\\t%y\\t%s\\t%m\\t%T@\\t%p\\n'`
@@ -234,10 +257,12 @@ export function fallbackListDirFromEntries(basePath: string, entries: DirEntry[]
 }
 
 export function buildStatCommand(path: string, opts?: BuildCommandOptions): string {
-  if (opts?.kind === "powershell") {
+  if (opts?.kind === "powershell" || opts?.kind === "cmd") {
+    const kind = opts.kind
     const q = psQuote(path)
     const fmt = '"{0}`t{1}`t{2}`t{3}`t{4}`t{5}`t{6}"'
-    return `$i=Get-Item -LiteralPath ${q} -ErrorAction SilentlyContinue; if(-not $i){exit 1}; $t=if($i.PSIsContainer){'directory'}else{'file'}; $mt=[int][double]$i.LastWriteTime.ToUniversalTime().Subtract([datetime]'1970-01-01').TotalSeconds; ${fmt} -f $t,$i.Length,'0','','',$mt,$i.FullName`
+    const script = `$i=Get-Item -LiteralPath ${q} -Force -ErrorAction SilentlyContinue; if(-not $i){[Console]::Error.WriteLine('Path not found');exit 1}; $t=if($i.PSIsContainer){'directory'}else{'file'}; $mt=[int][double]$i.LastWriteTime.ToUniversalTime().Subtract([datetime]'1970-01-01').TotalSeconds; ${fmt} -f $t,$i.Length,'0','','',$mt,$i.FullName`
+    return shellScript(script, kind)
   }
   return `LC_ALL=C stat -c '%F\t%s\t%a\t%U\t%G\t%Y\t%n' -- ${shellQuote(path)}`
 }
@@ -280,11 +305,13 @@ export interface GrepCommandParams {
 }
 
 export function buildGrepCommand(params: GrepCommandParams, opts?: BuildCommandOptions): string {
-  if (opts?.kind === "powershell") {
+  if (opts?.kind === "powershell" || opts?.kind === "cmd") {
+    const kind = opts.kind
     const caseOpt = params.caseInsensitive ? "" : " -CaseSensitive"
     const fmt = '"{0}:{1}:{2}"'
     const globFilter = params.glob ? ` | Where-Object { $_.Name -like ${psQuote(params.glob)} }` : ""
-    return `$item=Get-Item -LiteralPath ${psQuote(params.path)}; & { if ($item.PSIsContainer) { Get-ChildItem -LiteralPath $item.FullName -File -Recurse } else { $item } }${globFilter} | ForEach-Object { Select-String -LiteralPath $_.FullName -Pattern ${psQuote(params.pattern)} -Encoding UTF8${caseOpt} -ErrorAction SilentlyContinue } | ForEach-Object { ${fmt} -f $_.Path,$_.LineNumber,$_.Line }`
+    const script = `$item=Get-Item -LiteralPath ${psQuote(params.path)} -Force -ErrorAction SilentlyContinue; if(-not $item){[Console]::Error.WriteLine('Path not found');exit 1}; & { if ($item.PSIsContainer) { Get-ChildItem -LiteralPath $item.FullName -File -Recurse -Force -ErrorAction Stop } else { $item } }${globFilter} | ForEach-Object { Select-String -LiteralPath $_.FullName -Pattern ${psQuote(params.pattern)} -Encoding UTF8${caseOpt} -ErrorAction SilentlyContinue } | ForEach-Object { ${fmt} -f $_.Path,$_.LineNumber,$_.Line }`
+    return shellScript(script, kind)
   }
   let cmd = "grep -RInIZ"
   if (params.caseInsensitive) cmd += "i"
@@ -322,14 +349,16 @@ export interface FindCommandParams {
 }
 
 export function buildFindCommand(params: FindCommandParams, opts?: BuildCommandOptions): string {
-  if (opts?.kind === "powershell") {
-    let cmd = `Get-ChildItem -LiteralPath ${psQuote(params.path)} -Recurse -ErrorAction SilentlyContinue`
+  if (opts?.kind === "powershell" || opts?.kind === "cmd") {
+    const kind = opts.kind
+    const q = psQuote(params.path)
+    let cmd = `$root=Get-Item -LiteralPath ${q} -Force -ErrorAction SilentlyContinue; if(-not $root){[Console]::Error.WriteLine('Path not found');exit 1}; Get-ChildItem -LiteralPath ${q} -Recurse -Force -ErrorAction Stop`
     if (params.maxDepth !== undefined) cmd += ` -Depth ${Math.max(0, Math.floor(params.maxDepth))}`
     if (params.type) cmd += ` | Where-Object { $_.PSIsContainer -eq $(${params.type === "d"}) }`
     if (params.name) cmd += ` | Where-Object { $_.Name -like ${psQuote(params.name)} }`
     const fmt = '"{0}`t{1}`t{2}`t{3}"'
     cmd += ` | ForEach-Object { $t=if($_.PSIsContainer){'d'}else{'f'}; $mt=[int][double]$_.LastWriteTime.ToUniversalTime().Subtract([datetime]'1970-01-01').TotalSeconds; ${fmt} -f $_.FullName,$t,$_.Length,$mt }`
-    return cmd
+    return shellScript(cmd, kind)
   }
   let cmd = `find ${shellQuote(params.path)}`
   if (params.maxDepth !== undefined) cmd += ` -maxdepth ${Math.max(0, Math.floor(params.maxDepth))}`

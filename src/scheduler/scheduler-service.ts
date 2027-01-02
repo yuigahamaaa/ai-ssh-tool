@@ -19,6 +19,9 @@ import type {
   SchedulerEvent,
   AgentRecord,
   TaskOutputResult,
+  ExecutionGateOutcome,
+  TaskExecutionGate,
+  EventType,
 } from "./types.js"
 import { toSummary } from "./types.js"
 import { classifyCommand } from "./command-classifier.js"
@@ -28,6 +31,7 @@ import { OutputStore } from "./output-store.js"
 import { EventLog } from "./event-log.js"
 import { LockManager } from "./lock-manager.js"
 import { checkAdmission } from "./admission.js"
+import { TaskIndex } from "./task-index.js"
 
 const FINISHED_TASK_TTL_MS = 60 * 60 * 1000
 const EVICT_BATCH_SIZE = 100
@@ -87,6 +91,13 @@ export interface SchedulerServiceOptions {
   maxTotalRunning?: number
   maxLargeRunning?: number
   outputCleanupThrottleMs?: number
+  /** Returns true only when the exact connection configuration that owned a
+   *  restored queued task is currently bound and healthy. */
+  isConnectionReady?: (task: ScheduledTask) => boolean
+  /** Optional pre-execution gate (remote coordination). When omitted the
+   *  scheduler keeps its original synchronous dispatch contract and makes no
+   *  extra network calls. */
+  executionGate?: TaskExecutionGate
   /**
    * Lifecycle hooks for cross-system integration (e.g. the legacy
    * ExecTaskManager facade listens to these so its read paths can
@@ -98,6 +109,26 @@ export interface SchedulerServiceOptions {
     onTaskStarted?: (task: ScheduledTask) => void
     onTaskFinished?: (task: ScheduledTask) => void
   }
+}
+
+interface FinalizeTaskOptions {
+  status: ScheduledTaskStatus
+  exitCode?: number | null
+  signal?: string | null
+  decisionReason?: string
+  eventType?: EventType
+  eventData?: Record<string, unknown>
+  pump?: boolean
+  persist?: boolean
+  releaseLocks?: boolean
+  addToFinished?: boolean
+  submissionRejected?: true
+  submissionUncertain?: true
+  deleteOnPersistFail?: boolean
+  cleanupThrottle?: boolean
+  evict?: boolean
+  invokeHook?: boolean
+  finalizeOutput?: () => void
 }
 
 export class SchedulerService {
@@ -123,19 +154,18 @@ export class SchedulerService {
   private pumpingHosts = new Set<string>()
   private cancelling = new Set<string>()
   private disposing = false
+  private isConnectionReady?: (task: ScheduledTask) => boolean
+  private executionGate?: TaskExecutionGate
+  private gateAborted = new Set<string>()
+  private gatePending = new Set<string>()
 
-  private runningByHost = new Map<string, Set<string>>()
-  private queuedByHost = new Map<string, Set<string>>()
+  private taskIndex: TaskIndex
   // Map from running taskId -> lockIds the task owns. Used for periodic
   // lock renewal (see #1: long-running tasks would otherwise lose their
   // locks when DEFAULT_TTL expires). Entries are added on task start and
   // removed on task finish.
   private taskLockIds = new Map<string, string[]>()
   private lockRenewTimer: ReturnType<typeof setInterval> | null = null
-  // Sorted index of finished tasks by finishedAt (ascending). Insertion is
-  // O(log n) via binary search; eviction scans the head of the array for
-  // expired entries only — no need to walk the full `tasks` Map.
-  private finishedByTime: ScheduledTask[] = []
   private lastEvictAt = 0
   private idleEvictTimer: ReturnType<typeof setInterval> | null = null
   // Map from running background taskId -> stop() controller returned by
@@ -155,6 +185,10 @@ export class SchedulerService {
       startBackground: () => {},
     }
     this.hooks = opts?.hooks
+    this.isConnectionReady = opts?.isConnectionReady
+    this.executionGate = opts?.executionGate && opts.executionGate.enabled !== false
+      ? opts.executionGate
+      : undefined
     this.maxQueueSize = opts?.maxQueueSize ?? 50
     this.maxTotalRunning = opts?.maxTotalRunning ?? 4
     this.maxLargeRunning = opts?.maxLargeRunning ?? 1
@@ -164,6 +198,7 @@ export class SchedulerService {
     this.eventLog = opts?.eventLog ?? new EventLog()
     this.lockManager = new LockManager()
     this.outputCleanupThrottleMs = opts?.outputCleanupThrottleMs ?? 5 * 60 * 1000
+    this.taskIndex = new TaskIndex({ lookup: (taskId) => this.tasks.get(taskId) })
 
     this.restore()
     this.cleanupOutputs()
@@ -206,6 +241,24 @@ export class SchedulerService {
     // Stop any foreground/background streams started by the runner. Each
     // controller.stop() is best-effort and must not throw — we loop through
     // all of them and clear the maps so dispose() is idempotent.
+    const pendingGateIds = Array.from(this.gatePending)
+    for (const taskId of pendingGateIds) {
+      this.gateAborted.add(taskId)
+      const task = this.tasks.get(taskId)
+      if (task && task.status === "running") {
+        try {
+          this.finalizeTask(task, {
+            status: "cancelled",
+            decisionReason: "Cancelled because the scheduler was disposed before execution started.",
+            eventType: "task_cancelled",
+            eventData: { exitCode: task.exitCode ?? null },
+            pump: false,
+            cleanupThrottle: false,
+            evict: false,
+          })
+        } catch { /* best-effort shutdown */ }
+      }
+    }
     for (const [taskId, controller] of this.foregroundTaskControllers) {
       try { controller.stop() } catch { /* best-effort */ }
       this.foregroundTaskControllers.delete(taskId)
@@ -247,9 +300,32 @@ export class SchedulerService {
       this.addToIndex(task)
     }
     for (const task of queued) {
+      task.awaitingConnection = true
+      task.recoveryState = task.connectionKey ? "awaiting_connection" : "needs_review"
+      if (!task.connectionKey) {
+        task.decisionReason = "Restored queued task has no connection binding; manual review is required before it can run."
+      } else if (!task.decisionReason) {
+        task.decisionReason = "Restored queued task is waiting for its original connection binding."
+      }
       this.tasks.set(task.id, task)
       this.addToIndex(task)
     }
+  }
+
+  /**
+   * Wake restored queued tasks whose original connection binding just became
+   * ready. Repeating this call is harmless because dispatched tasks are no
+   * longer queued, and tasks for other configurations are never matched.
+   */
+  notifyConnectionReady(connectionKey: string): void {
+    if (!connectionKey) return
+    const hosts = new Set<string>()
+    for (const task of this.getQueuedTasks()) {
+      if (task.awaitingConnection && task.connectionKey === connectionKey && this.isRecoveredTaskReady(task)) {
+        hosts.add(task.hostId)
+      }
+    }
+    for (const hostId of hosts) this.pumpQueue(hostId)
   }
 
   registerAgent(agent: AgentIdentity): AgentRecord {
@@ -330,36 +406,22 @@ export class SchedulerService {
     const task = this.tasks.get(taskId)
     if (!task) return
     if (task.status !== "running") return
-    this.removeFromIndex(task)
-    task.exitCode = result.code
-    task.signal = result.signal ?? null
-    task.status = (result.status as ScheduledTaskStatus | undefined) ?? (result.code === 0 ? "completed" : "failed")
-    task.finishedAt = Date.now()
-    task.updatedAt = Date.now()
-    this.addToFinishedIndex(task)
-    this.lockManager.releaseForTask(taskId)
-    this.clearTaskLocks(taskId)
-    if (result.stdout) this.outputStore.appendStdout(taskId, result.stdout)
-    if (result.stderr) this.outputStore.appendStderr(taskId, result.stderr)
-    const output = this.outputStore.get(taskId)
-    if (output) {
-      task.stdoutTail = output.stdoutTail.toString("utf8")
-      task.stderrTail = output.stderrTail.toString("utf8")
-      task.stdoutBytes = output.stdoutBytes
-      task.stderrBytes = output.stderrBytes
-    }
-    this.persistTerminal(task)
-    this.eventLog.log("task_finished_external", {
-      taskId: task.id,
-      hostId: task.hostId,
-      agentId: task.agentId,
-      data: { code: result.code, signal: result.signal ?? null },
+    this.finalizeTask(task, {
+      status: (result.status as ScheduledTaskStatus | undefined) ?? (result.code === 0 ? "completed" : "failed"),
+      exitCode: result.code,
+      signal: result.signal ?? null,
+      eventType: "task_finished_external",
+      eventData: { code: result.code, signal: result.signal ?? null },
+      finalizeOutput: () => {
+        if (result.stdout) this.outputStore.appendStdout(taskId, result.stdout)
+        if (result.stderr) this.outputStore.appendStderr(taskId, result.stderr)
+        this.syncTaskOutputSnapshot(taskId, task)
+      },
+      pump: true,
+      cleanupThrottle: true,
+      evict: true,
+      invokeHook: true,
     })
-    this.resolveWaiters(taskId, task)
-    this.pumpQueue(task.hostId)
-    this.cleanupOutputsThrottled()
-    this.evictOldTasks()
-    this.invokeHook("onTaskFinished", task)
   }
 
   appendExternalOutput(taskId: string, stdout: string, stderr: string): void {
@@ -367,12 +429,7 @@ export class SchedulerService {
     if (!task || task.status !== "running") return
     if (stdout) this.outputStore.appendStdout(taskId, stdout)
     if (stderr) this.outputStore.appendStderr(taskId, stderr)
-    const output = this.outputStore.get(taskId)
-    if (output) {
-      task.stdoutTail = output.stdoutTail.toString("utf8")
-      task.stderrTail = output.stderrTail.toString("utf8")
-      task.stdoutBytes = output.stdoutBytes
-      task.stderrBytes = output.stderrBytes
+    if (this.syncTaskOutputSnapshot(taskId, task)) {
       task.updatedAt = Date.now()
       this.persistence.saveTask(task)
     }
@@ -453,6 +510,10 @@ export class SchedulerService {
       }
     }
 
+    // A ready restored task must be admitted before a newly submitted task on
+    // the same host, even if another compatibility path forgot to wake it.
+    this.pumpReadyRecovered(req.host.id)
+
     const task = this.createTask(req, effectiveCwd, classification)
     task.connectionKey = connectionKey
     task.requestIdentity = identity
@@ -470,6 +531,7 @@ export class SchedulerService {
         effectiveCwd,
         classification,
         ...(started ? {} : { status: task.submissionUncertain ? "unknown" as const : task.status }),
+        ...(started && this.executionGate ? { preExecution: { state: "pending" as const } } : {}),
         reason: started ? "Host has capacity; started execution." : task.decisionReason ?? "Unable to start task.",
       }
     }
@@ -523,15 +585,29 @@ export class SchedulerService {
       effectiveCwd,
       classification,
       blockers,
+      ...(this.executionGate ? { preExecution: { state: "pending" as const } } : {}),
       reason: `${admission.reason} Command queued.`,
       recommendedNextStep: "Do unrelated read-only work; call ssh_wait_task or ssh_queue_status later.",
     }
   }
 
-  queueStatus(hostId?: string, limit = 20, agentId?: string): QueueStatus & { locks?: SchedulerLock[]; events?: SchedulerEvent[] } {
-    const running = this.getRunningTasks(hostId).slice(0, limit).map(toSummary)
-    const queued = this.getQueuedTasks(hostId).slice(0, limit).map(toSummary)
-    const recent = this.getFinishedTasks(hostId, limit)
+  queueStatus(
+    hostIdOrFilter?: string | { hostId?: string; limit?: number; agentId?: string; hostname?: string },
+    limitArg = 20,
+    agentIdArg?: string,
+    hostnameArg?: string,
+  ): QueueStatus & { locks?: SchedulerLock[]; events?: SchedulerEvent[] } {
+    const filter = typeof hostIdOrFilter === "object" && hostIdOrFilter !== null
+      ? hostIdOrFilter
+      : { hostId: hostIdOrFilter, limit: limitArg, agentId: agentIdArg, hostname: hostnameArg }
+    const hostId = filter.hostId
+    const limit = filter.limit ?? 20
+    const agentId = filter.agentId
+    const hostname = filter.hostname
+    const matchesHostname = (task: ScheduledTask) => !hostname || task.hostname === hostname
+    const running = this.getRunningTasks(hostId).filter(matchesHostname).slice(0, limit).map(toSummary)
+    const queued = this.getQueuedTasks(hostId).filter(matchesHostname).slice(0, limit).map(toSummary)
+    const recent = this.getFinishedTasks(hostId, limit, hostname)
 
     return {
       hostId,
@@ -554,9 +630,21 @@ export class SchedulerService {
   }
 
   getTaskOutput(taskId: string, mode: "tail" | "full" = "tail"): TaskOutputResult {
-    const output = this.outputStore.getOutput(taskId, mode)
-    if (output.outputIncomplete) return output
     const task = this.getTask(taskId)
+    const persisted = task
+      ? {
+        logicalBytes: { stdout: task.stdoutBytes ?? 0, stderr: task.stderrBytes ?? 0 },
+        ...(task.stdoutStoredBytes !== undefined || task.stderrStoredBytes !== undefined
+          ? { storedBytes: { stdout: task.stdoutStoredBytes ?? 0, stderr: task.stderrStoredBytes ?? 0 } }
+          : {}),
+        ...(task.stdoutFileTruncated !== undefined || task.stderrFileTruncated !== undefined
+          ? { fileTruncated: { stdout: task.stdoutFileTruncated ?? false, stderr: task.stderrFileTruncated ?? false } }
+          : {}),
+        ...(task.outputIncomplete ? { outputIncomplete: task.outputIncomplete } : {}),
+      }
+      : undefined
+    const output = this.outputStore.getOutput(taskId, mode, undefined, persisted)
+    if (output.outputIncomplete) return output
     const incomplete = task?.outputIncomplete
     if (!incomplete) return output
     return {
@@ -634,38 +722,28 @@ export class SchedulerService {
       this.cancelling.delete(taskId)
     }
 
-    this.removeFromIndex(task)
-    task.status = "cancelled"
-    task.finishedAt = task.updatedAt = Date.now()
-    task.decisionReason = "Cancelled by cancel request."
-    this.addToFinishedIndex(task)
-    this.taskRunners.delete(taskId)
-    this.streamedOutputTasks.delete(taskId)
-    this.lockManager.releaseForTask(taskId)
-    this.clearTaskLocks(taskId)
-    const persisted = this.persistTerminal(task)
-    this.eventLog.log("task_cancelled", { taskId, hostId, agentId: task.agentId })
-
-    this.resolveWaiters(taskId, task)
-
-    if (pump) this.pumpQueue(hostId)
-    this.invokeHook("onTaskFinished", task)
-
-    return persisted
+    return this.finalizeTask(task, {
+      status: "cancelled",
+      decisionReason: "Cancelled by cancel request.",
+      eventType: "task_cancelled",
+      eventData: { exitCode: task.exitCode ?? null },
+      pump,
+      cleanupThrottle: false,
+      evict: false,
+      invokeHook: true,
+    })
   }
 
   private cancelQueuedTask(task: ScheduledTask, reason: string): boolean {
-    this.removeFromIndex(task)
-    task.status = "cancelled"
-    task.finishedAt = task.updatedAt = Date.now()
     task.queuePosition = undefined
-    task.decisionReason = reason
-    this.addToFinishedIndex(task)
-    this.taskRunners.delete(task.id)
-    const persisted = this.persistTerminal(task)
-    this.resolveWaiters(task.id, task)
-    this.invokeHook("onTaskFinished", task)
-    return persisted
+    return this.finalizeTask(task, {
+      status: "cancelled",
+      decisionReason: reason,
+      pump: false,
+      cleanupThrottle: false,
+      evict: false,
+      invokeHook: true,
+    })
   }
 
   abortActiveTasks(reason: string): { cancelled: number; cancelFailed: number } {
@@ -696,13 +774,10 @@ export class SchedulerService {
   }
 
   cleanupOutputs(): { deletedFiles: number; deletedBytes: number; keptFiles: number } {
-    const protectedTaskIds: string[] = []
-    for (const [, ids] of this.runningByHost) {
-      for (const id of ids) protectedTaskIds.push(id)
-    }
-    for (const [, ids] of this.queuedByHost) {
-      for (const id of ids) protectedTaskIds.push(id)
-    }
+    const protectedTaskIds = [
+      ...this.taskIndex.getRunningIds(),
+      ...this.taskIndex.getQueuedIds(),
+    ]
     return this.outputStore.cleanup(undefined, protectedTaskIds)
   }
 
@@ -754,7 +829,7 @@ export class SchedulerService {
   listTasks(hostname?: string): ScheduledTask[] {
     const all = Array.from(this.tasks.values())
     if (!hostname) return all
-    return all.filter((t) => t.hostId === hostname)
+    return all.filter((t) => (t.hostname ?? t.hostId) === hostname)
   }
 
   getRunner(): TaskRunner {
@@ -798,6 +873,7 @@ export class SchedulerService {
       agentId: req.agent.id,
       agentName: req.agent.name,
       hostId: req.host.id,
+      ...(req.host.targetHost ? { hostname: req.host.targetHost } : {}),
       profileKey: req.host.profileKey,
       sessionId: req.sessionId,
       command: req.command,
@@ -814,6 +890,7 @@ export class SchedulerService {
       stderrBytes: 0,
       timeoutMs: req.timeoutMs,
       background: req.background,
+      ...(req.force === true ? { force: true } : {}),
     }
   }
 
@@ -859,6 +936,8 @@ export class SchedulerService {
     task.queuePosition = undefined
     task.startedAt = Date.now()
     task.updatedAt = task.startedAt
+    delete task.awaitingConnection
+    delete task.recoveryState
     this.addToIndex(task)
     // The queue -> running transition must be durable before the runner is
     // invoked. Otherwise a crash/pre-flush snapshot would still say queued
@@ -874,6 +953,94 @@ export class SchedulerService {
     this.invokeHook("onTaskStarted", task)
     if (task.status !== "running") return true
 
+    if (this.executionGate) {
+      const gateController = {
+        stop: () => {
+          this.gateAborted.add(task.id)
+        },
+      }
+      this.gatePending.add(task.id)
+      this.foregroundTaskControllers.set(task.id, gateController)
+      void this.runGatedExecution(task, gateController)
+      return true
+    }
+    this.launchRunner(task)
+    return true
+  }
+
+  private async runGatedExecution(
+    task: ScheduledTask,
+    gateController: { stop: () => void },
+  ): Promise<void> {
+    const gate = this.executionGate!
+    try {
+      const decision = await gate.beforeExecute(task)
+      if (this.gateAborted.has(task.id) || this.disposing || task.status !== "running") {
+        this.gateAborted.delete(task.id)
+        this.gatePending.delete(task.id)
+        if (this.foregroundTaskControllers.get(task.id) === gateController) {
+          this.foregroundTaskControllers.delete(task.id)
+        }
+        // The task may have been cancelled while the gate was still waiting
+        // for its lease. Release any lease that arrived late with the real
+        // terminal outcome exactly once.
+        if (task.status !== "running") this.notifyGateTaskFinished(task)
+        return
+      }
+      if (this.foregroundTaskControllers.get(task.id) === gateController) {
+        this.foregroundTaskControllers.delete(task.id)
+      }
+      this.gatePending.delete(task.id)
+      if (!decision.execute) {
+        if (decision.coordination) task.coordination = decision.coordination
+        const status = decision.terminalStatus ?? "failed"
+        const exitCode = status === "cancelled" ? (typeof task.exitCode === "number" ? task.exitCode : 130) : 1
+        this.finalizeTask(task, {
+          status,
+          exitCode,
+          decisionReason: decision.reason ?? "Task was not executed because its pre-execution gate did not allow it.",
+          eventType: status === "cancelled" ? "task_cancelled" : "task_failed",
+          eventData: { exitCode, reason: decision.reason ?? "pre-execution gate rejected" },
+          pump: true,
+          cleanupThrottle: true,
+          evict: true,
+        })
+        return
+      }
+      if (decision.coordination) {
+        task.coordination = decision.coordination
+        try {
+          this.persistence.saveTaskSync(task)
+        } catch {
+          // Coordination metadata is supplementary; terminal persistence below
+          // still reports real failures.
+        }
+      }
+      this.launchRunner(task)
+    } catch (err) {
+      if (this.gatePending.delete(task.id)) {
+        if (this.foregroundTaskControllers.get(task.id) === gateController) {
+          this.foregroundTaskControllers.delete(task.id)
+        }
+      }
+      this.gateAborted.delete(task.id)
+      if (task.status === "running") {
+        const message = err instanceof Error ? err.message : String(err)
+        this.finalizeTask(task, {
+          status: "failed",
+          exitCode: 1,
+          decisionReason: `Pre-execution gate failed closed before dispatch: ${message}`,
+          eventType: "task_failed",
+          eventData: { exitCode: 1, reason: message },
+          pump: true,
+          cleanupThrottle: true,
+          evict: true,
+        })
+      }
+    }
+  }
+
+  private launchRunner(task: ScheduledTask): void {
     try {
       const runner = this.taskRunners.get(task.id) ?? this.runner
       if (task.background && runner.startBackground) {
@@ -938,7 +1105,6 @@ export class SchedulerService {
         err instanceof Error ? err.message : String(err)
       )
     }
-    return true
   }
 
   /**
@@ -947,43 +1113,29 @@ export class SchedulerService {
    * resumable queued snapshot from disk, and pump queued work.
    */
   private handleStartPersistenceFailure(task: ScheduledTask, err: unknown): void {
-    this.removeFromIndex(task)
-    const now = Date.now()
     const message = err instanceof Error ? err.message : String(err)
-    task.status = "failed"
-    task.exitCode = 1
-    task.signal = null
-    task.finishedAt = now
-    task.updatedAt = now
     if (!task.durableQueue) task.submissionRejected = true
     if (err instanceof TaskCommitUncertainError) task.submissionUncertain = true
-    task.decisionReason = `Failed to persist running state before dispatch: ${message}`
-    this.addToFinishedIndex(task)
-    this.streamedOutputTasks.delete(task.id)
-    this.lockManager.releaseForTask(task.id)
-    this.clearTaskLocks(task.id)
-    this.taskRunners.delete(task.id)
-    if (!this.persistTerminal(task)) {
-      try { this.persistence.deleteTask(task.id) } catch { /* best-effort */ }
-    }
-    try {
-      this.eventLog.log("task_failed", {
-        taskId: task.id,
-        hostId: task.hostId,
-        agentId: task.agentId,
-        data: { exitCode: 1, reason: task.decisionReason },
-      })
-    } catch { /* non-fatal */ }
-    this.resolveWaiters(task.id, task)
-    this.cleanupOutputsThrottled()
-    this.evictOldTasks()
-    this.invokeHook("onTaskFinished", task)
+    this.finalizeTask(task, {
+      status: "failed",
+      exitCode: 1,
+      signal: null,
+      decisionReason: `Failed to persist running state before dispatch: ${message}`,
+      eventType: "task_failed",
+      eventData: { exitCode: 1, reason: `Failed to persist running state before dispatch: ${message}` },
+      pump: false,
+      deleteOnPersistFail: true,
+      cleanupThrottle: true,
+      evict: true,
+      invokeHook: true,
+    })
   }
 
   private persistTerminal(task: ScheduledTask): boolean {
     try {
       this.persistence.discardPendingTask(task.id)
       this.outputStore.flush(task.id)
+      this.syncTaskOutputSnapshot(task.id, task)
       const incomplete = this.outputStore.getIncomplete(task.id)
       if (incomplete) task.outputIncomplete = incomplete
       delete task.persistenceError
@@ -1003,67 +1155,125 @@ export class SchedulerService {
     const task = this.tasks.get(taskId)
     if (!task || this.cancelling.has(taskId)) return
     if (task.status !== "running") return
-
-    this.taskRunners.delete(taskId)
-    this.removeFromIndex(task)
-    task.status = status
-    task.exitCode = exitCode
-    task.signal = signal ?? null
-    task.finishedAt = Date.now()
-    task.updatedAt = Date.now()
-    this.addToFinishedIndex(task)
-
     const alreadyStreamed = this.streamedOutputTasks.get(taskId)
-    this.streamedOutputTasks.delete(taskId)
-
-    try {
-      if (stdout && !alreadyStreamed?.stdout) {
-        this.outputStore.appendStdout(taskId, stdout)
-      }
-      if (stderr && !alreadyStreamed?.stderr) {
-        this.outputStore.appendStderr(taskId, stderr)
-      }
-      const output = this.outputStore.get(taskId)
-      if (output) {
-        task.stdoutTail = output.stdoutTail.toString("utf8")
-        task.stdoutBytes = output.stdoutBytes
-        task.stderrTail = output.stderrTail.toString("utf8")
-        task.stderrBytes = output.stderrBytes
-      }
-    } catch (_err) {
-      // Ignore output store errors - task state transitions are more important.
-      // The output will be unavailable for this task, but the task itself completes.
-    }
-
-    this.lockManager.releaseForTask(taskId)
-    this.clearTaskLocks(taskId)
-
-    this.persistTerminal(task)
-    try {
-      const eventType = status === "completed" ? "task_completed" : status === "failed" ? "task_failed" : status === "cancelled" ? "task_cancelled" : "task_timed_out"
-      this.eventLog.log(eventType, { taskId: task.id, hostId: task.hostId, agentId: task.agentId, data: { exitCode } })
-    } catch (_err) {
-      // Event log failure is non-fatal.
-    }
-
-    this.resolveWaiters(taskId, task)
-
-    this.pumpQueue(task.hostId)
-    this.cleanupOutputsThrottled()
-    this.evictOldTasks()
-    this.invokeHook("onTaskFinished", task)
+    const eventType: EventType = status === "completed" ? "task_completed"
+      : status === "failed" ? "task_failed"
+        : status === "cancelled" ? "task_cancelled"
+          : "task_timed_out"
+    this.finalizeTask(task, {
+      status,
+      exitCode,
+      signal: signal ?? null,
+      finalizeOutput: () => {
+        if (stdout && !alreadyStreamed?.stdout) {
+          this.outputStore.appendStdout(taskId, stdout)
+        }
+        if (stderr && !alreadyStreamed?.stderr) {
+          this.outputStore.appendStderr(taskId, stderr)
+        }
+      },
+      eventType,
+      eventData: { exitCode },
+      pump: true,
+      cleanupThrottle: true,
+      evict: true,
+      invokeHook: true,
+    })
   }
 
-  private syncTaskOutputSnapshot(taskId: string): void {
-    const task = this.tasks.get(taskId)
-    if (!task) return
+  /**
+   * Single terminal-state pipeline shared by runner completion, cancellation,
+   * external task completion, queue rejection and persistence failure.
+   */
+  private finalizeTask(task: ScheduledTask, options: FinalizeTaskOptions): boolean {
+    if (TERMINAL_TASK_STATUSES.has(task.status)) return false
+    this.taskRunners.delete(task.id)
+    this.gatePending.delete(task.id)
+    this.gateAborted.delete(task.id)
+    this.removeFromIndex(task)
+
+    const now = Date.now()
+    task.status = options.status
+    if (options.exitCode !== undefined) task.exitCode = options.exitCode
+    if (options.signal !== undefined) task.signal = options.signal
+    if (options.decisionReason !== undefined) task.decisionReason = options.decisionReason
+    if (options.submissionRejected) task.submissionRejected = true
+    if (options.submissionUncertain) task.submissionUncertain = true
+    task.finishedAt = now
+    task.updatedAt = now
+    if (options.addToFinished !== false) this.addToFinishedIndex(task)
+
+    if (options.finalizeOutput) {
+      try { options.finalizeOutput() } catch { /* output errors must not block task transition */ }
+    }
+    this.streamedOutputTasks.delete(task.id)
+    try { this.syncTaskOutputSnapshot(task.id, task) } catch { /* best-effort */ }
+
+    if (options.releaseLocks !== false) {
+      this.lockManager.releaseForTask(task.id)
+      this.clearTaskLocks(task.id)
+    }
+
+    let persisted = true
+    if (options.persist !== false) {
+      persisted = this.persistTerminal(task)
+      if (!persisted && options.deleteOnPersistFail) {
+        try { this.persistence.deleteTask(task.id) } catch { /* best-effort */ }
+      }
+    }
+
+    if (options.eventType) {
+      try {
+        this.eventLog.log(options.eventType, {
+          taskId: task.id,
+          hostId: task.hostId,
+          agentId: task.agentId,
+          data: options.eventData ?? { exitCode: task.exitCode ?? null },
+        })
+      } catch { /* event log failure is non-fatal */ }
+    }
+
+    this.notifyGateTaskFinished(task)
+    this.resolveWaiters(task.id, task)
+    if (options.pump !== false) this.pumpQueue(task.hostId)
+    if (options.cleanupThrottle) this.cleanupOutputsThrottled()
+    if (options.evict) this.evictOldTasks()
+    if (options.invokeHook !== false) this.invokeHook("onTaskFinished", task)
+    return persisted
+  }
+
+  private notifyGateTaskFinished(task: ScheduledTask): void {
+    if (!this.executionGate) return
+    const outcome: ExecutionGateOutcome = task.status === "completed"
+      ? "success"
+      : task.status === "cancelled" ? "cancelled" : "failed"
+    try {
+      const result = this.executionGate.onTaskFinished(task, outcome)
+      if (result && typeof (result as Promise<void>).catch === "function") {
+        ;(result as Promise<void>).catch(() => { /* gate cleanup is best-effort */ })
+      }
+    } catch { /* gate cleanup is best-effort */ }
+  }
+
+  private syncTaskOutputSnapshot(taskId: string, task = this.tasks.get(taskId)): boolean {
+    if (!task) return false
     const output = this.outputStore.get(taskId)
-    if (!output) return
+    if (!output) return false
     task.stdoutTail = output.stdoutTail.toString("utf8")
     task.stdoutBytes = output.stdoutBytes
     task.stderrTail = output.stderrTail.toString("utf8")
     task.stderrBytes = output.stderrBytes
+    const metadata = this.outputStore.getStorageMetadata(taskId)
+    if (metadata) {
+      task.stdoutStoredBytes = metadata.stdoutStoredBytes
+      task.stderrStoredBytes = metadata.stderrStoredBytes
+      task.stdoutFileTruncated = metadata.stdoutFileTruncated
+      task.stderrFileTruncated = metadata.stderrFileTruncated
+      if (metadata.outputIncomplete) task.outputIncomplete = { ...metadata.outputIncomplete }
+      if (metadata.outputMissing) task.outputMissing = { ...metadata.outputMissing }
+    }
     task.updatedAt = Date.now()
+    return true
   }
 
   private isCancelled(task: ScheduledTask): boolean {
@@ -1078,20 +1288,22 @@ export class SchedulerService {
   }
 
   private rejectUnacceptedTask(task: ScheduledTask, reason: string): void {
-    this.removeFromIndex(task)
-    task.status = "failed"
-    task.exitCode = 1
-    task.finishedAt = task.updatedAt = Date.now()
-    task.decisionReason = reason
-    task.submissionRejected = true
-    this.taskRunners.delete(task.id)
-    this.addToFinishedIndex(task)
-    this.resolveWaiters(task.id, task)
-    this.invokeHook("onTaskFinished", task)
+    this.finalizeTask(task, {
+      status: "failed",
+      exitCode: 1,
+      decisionReason: reason,
+      submissionRejected: true,
+      pump: false,
+      persist: false,
+      releaseLocks: false,
+      cleanupThrottle: false,
+      evict: false,
+      invokeHook: true,
+    })
   }
 
   private enqueue(task: ScheduledTask): boolean {
-    const queuedCount = this.queuedByHost.get(task.hostId)?.size ?? 0
+    const queuedCount = this.taskIndex.getQueuedIds(task.hostId).length
     if (queuedCount >= this.maxQueueSize) {
       this.rejectUnacceptedTask(task, "Queue is full. Try again later or remove queued tasks.")
       return false
@@ -1124,7 +1336,8 @@ export class SchedulerService {
       while (true) {
         const running = this.getRunningTasks(hostId)
         if (running.length >= this.maxTotalRunning) break
-        const task = this.getQueuedTasks(hostId).find(candidate => !this.findBlockers(candidate, running))
+        const task = this.getQueuedTasks(hostId).find(candidate =>
+          this.isRecoveredTaskReady(candidate) && !this.findBlockers(candidate, running))
         if (!task) break
         const started = this.startTask(task)
         if (started) this.eventLog.log("task_dequeued", { taskId: task.id, hostId, agentId: task.agentId })
@@ -1136,63 +1349,33 @@ export class SchedulerService {
     }
   }
 
+  private isRecoveredTaskReady(task: ScheduledTask): boolean {
+    if (!task.awaitingConnection) return true
+    if (!task.connectionKey) return false
+    if (!this.isConnectionReady) return false
+    try {
+      return this.isConnectionReady(task) === true
+    } catch {
+      return false
+    }
+  }
+
+  private pumpReadyRecovered(hostId: string): void {
+    const hasReadyRecovered = this.getQueuedTasks(hostId)
+      .some(task => task.awaitingConnection && this.isRecoveredTaskReady(task))
+    if (hasReadyRecovered) this.pumpQueue(hostId)
+  }
+
   private getRunningTasks(hostId?: string): ScheduledTask[] {
-    if (hostId) {
-      const ids = this.runningByHost.get(hostId)
-      if (!ids) return []
-      const tasks: ScheduledTask[] = []
-      for (const id of ids) {
-        const t = this.tasks.get(id)
-        if (t && t.status === "running") tasks.push(t)
-      }
-      return tasks
-    }
-    const tasks: ScheduledTask[] = []
-    for (const [, ids] of this.runningByHost) {
-      for (const id of ids) {
-        const t = this.tasks.get(id)
-        if (t && t.status === "running") tasks.push(t)
-      }
-    }
-    return tasks
+    return this.taskIndex.getRunningTasks(hostId)
   }
 
   private getQueuedTasks(hostId?: string): ScheduledTask[] {
-    if (hostId) {
-      const ids = this.queuedByHost.get(hostId)
-      if (!ids) return []
-      const tasks: ScheduledTask[] = []
-      for (const id of ids) {
-        const t = this.tasks.get(id)
-        if (t && t.status === "queued") tasks.push(t)
-      }
-      return tasks.sort((a, b) => (a.queuedAt ?? 0) - (b.queuedAt ?? 0))
-    }
-    const tasks: ScheduledTask[] = []
-    for (const [, ids] of this.queuedByHost) {
-      for (const id of ids) {
-        const t = this.tasks.get(id)
-        if (t && t.status === "queued") tasks.push(t)
-      }
-    }
-    return tasks.sort((a, b) => (a.queuedAt ?? 0) - (b.queuedAt ?? 0))
+    return this.taskIndex.getQueuedTasks(hostId)
   }
 
-  private getFinishedTasks(hostId?: string, limit = 20): ScheduledTaskSummary[] {
-    // Walk `finishedByTime` from newest to oldest and stop as soon as we
-    // collected `limit` matches. The array is already kept in ascending
-    // `finishedAt` order by `addToFinishedIndex`, so a reverse scan gives
-    // newest-first without a sort, and we never need to walk the full
-    // `tasks` Map.
-    const FINISHED_STATUSES = new Set<string>(["completed", "failed", "cancelled", "timeout", "stale"])
-    const out: ScheduledTaskSummary[] = []
-    for (let i = this.finishedByTime.length - 1; i >= 0 && out.length < limit; i--) {
-      const t = this.finishedByTime[i]
-      if (hostId && t.hostId !== hostId) continue
-      if (!FINISHED_STATUSES.has(t.status)) continue
-      out.push(toSummary(t))
-    }
-    return out
+  private getFinishedTasks(hostId?: string, limit = 20, hostname?: string): ScheduledTaskSummary[] {
+    return this.taskIndex.getFinishedTasks({ hostId, hostname, limit }).map(toSummary)
   }
 
   private recomputeQueuePositions(hostId: string): void {
@@ -1211,107 +1394,33 @@ export class SchedulerService {
   }
 
   private addToIndex(task: ScheduledTask): void {
-    if (task.status === "running") {
-      let set = this.runningByHost.get(task.hostId)
-      if (!set) { set = new Set(); this.runningByHost.set(task.hostId, set) }
-      set.add(task.id)
-    } else if (task.status === "queued") {
-      let set = this.queuedByHost.get(task.hostId)
-      if (!set) { set = new Set(); this.queuedByHost.set(task.hostId, set) }
-      set.add(task.id)
-    }
+    this.taskIndex.addActiveTask(task)
   }
 
   private removeFromIndex(task: ScheduledTask): void {
-    if (task.status === "running") {
-      const set = this.runningByHost.get(task.hostId)
-      if (set) {
-        set.delete(task.id)
-        if (set.size === 0) this.runningByHost.delete(task.hostId)
-      }
-    } else if (task.status === "queued") {
-      const set = this.queuedByHost.get(task.hostId)
-      if (set) {
-        set.delete(task.id)
-        if (set.size === 0) this.queuedByHost.delete(task.hostId)
-      }
-    }
+    this.taskIndex.removeActiveTask(task)
   }
 
-  /**
-   * Insert `task` into `finishedByTime` keeping the array sorted by
-   * `finishedAt` ascending. We use a binary search to find the insertion
-   * point in O(log n), then `splice` to insert in O(n) — total O(n) per
-   * finish, but eviction becomes O(k) where k is the number of expired
-   * tasks, not O(total tasks).
-   */
   private addToFinishedIndex(task: ScheduledTask): void {
-    const ts = task.finishedAt ?? task.updatedAt ?? Date.now()
-    let lo = 0
-    let hi = this.finishedByTime.length
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1
-      const midTs = this.finishedByTime[mid].finishedAt ?? this.finishedByTime[mid].updatedAt ?? 0
-      if (midTs <= ts) lo = mid + 1
-      else hi = mid
-    }
-    this.finishedByTime.splice(lo, 0, task)
+    this.taskIndex.addFinishedTask(task)
   }
 
   private removeFromFinishedIndex(task: ScheduledTask): void {
-    // Binary search by finishedAt (the same key used for the sort order
-    // in addToFinishedIndex). We do NOT rely on the timestamp being unique —
-    // duplicates are resolved with a linear scan over the equal-key range.
-    const targetTs = task.finishedAt ?? task.updatedAt ?? 0
-    let lo = 0
-    let hi = this.finishedByTime.length
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1
-      const midTs = this.finishedByTime[mid].finishedAt ?? this.finishedByTime[mid].updatedAt ?? 0
-      if (midTs < targetTs) lo = mid + 1
-      else hi = mid
-    }
-    // Linear scan over the equal-key range to find the exact task object.
-    // The range is bounded by FINISHED_TASK_TTL_MS clustering, so this is
-    // typically O(1) — only O(n) in adversarial cases.
-    for (let i = lo; i < this.finishedByTime.length; i++) {
-      const candidate = this.finishedByTime[i]
-      const candidateTs = candidate.finishedAt ?? candidate.updatedAt ?? 0
-      if (candidateTs > targetTs) break
-      if (candidate === task) {
-        this.finishedByTime.splice(i, 1)
-        return
-      }
-    }
+    this.taskIndex.removeFinishedTask(task)
   }
 
   private evictOldTasks(): void {
     const now = Date.now()
     if (now - this.lastEvictAt < 60_000) return
     this.lastEvictAt = now
-
-    // Walk the head of the sorted index — no need to scan the full Map.
-    // Skip tasks that are still running/queued (defensive: the index should
-    // only contain finished tasks, but be safe).
-    let evicted = 0
-    while (evicted < EVICT_BATCH_SIZE && this.finishedByTime.length > 0) {
-      const head = this.finishedByTime[0]
-      const finishedAt = head.finishedAt ?? head.updatedAt ?? 0
-      if (now - finishedAt <= FINISHED_TASK_TTL_MS) break
-      this.finishedByTime.shift()
-      // Only drop from the main map if no one is still referencing it via
-      // a long-lived waiter or queue-status snapshot. In practice the
-      // `waitTask` API returns a snapshot of the task; subsequent reads
-      // (queueStatus, getTask) will return undefined and callers handle it.
+    const evicted = this.taskIndex.evictExpiredFinished(now, FINISHED_TASK_TTL_MS, EVICT_BATCH_SIZE)
+    for (const head of evicted) {
       this.tasks.delete(head.id)
       this.streamedOutputTasks.delete(head.id)
       // Delete the on-disk task file and output files so they don't
-      // accumulate forever. Previously evictOldTasks only cleared the
-      // in-memory Map, leaving tasks/<id>.json and stdout/stderr files
-      // on disk indefinitely.
+      // accumulate forever.
       try { this.persistence.deleteTask(head.id) } catch { /* best-effort */ }
       try { this.outputStore.remove(head.id) } catch { /* best-effort */ }
-      evicted++
     }
   }
 

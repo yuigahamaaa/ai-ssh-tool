@@ -30,11 +30,18 @@ export function printScheduledResponse(response: IPCResponse, submit: boolean, t
 
   const decision = response.data as any
   const result = decision.result
+  const coordination = decision.coordination ?? result?.coordination
   if (!submit && decision.action === "run_now" && result) {
     if (result.stdout) process.stdout.write(result.stdout)
     if (result.stderr) process.stderr.write(result.stderr)
-    if (result.outputIncomplete) {
+    if (coordination?.warning) {
+      console.error(`[ssh-exec] coordination: ${coordination.warning}`)
+    }
+    if (result.outputIncomplete || result.outputMissing) {
       console.error(JSON.stringify({ taskId: decision.taskId, outputIncomplete: result.outputIncomplete }))
+      if (result.outputMissing) {
+        console.error(JSON.stringify({ taskId: decision.taskId, outputMissing: result.outputMissing }))
+      }
     } else if (result.truncated) {
       console.error(`\n[ssh-exec] output truncated; full output files:`)
       console.error(`[ssh-exec] stdout: ${result.stdoutPath}`)

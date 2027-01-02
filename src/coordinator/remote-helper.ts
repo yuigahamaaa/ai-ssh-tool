@@ -1,16 +1,22 @@
 #!/usr/bin/env node
 
 import { createInterface } from "readline"
-import { UnixSocketCoordinatorTransport, RemoteCoordinatorClient } from "./client.js"
-import { parseCoordinatorRequest } from "./protocol.js"
+import { UnixSocketCoordinatorTransport, resolveCoordinatorSocketPath } from "./client.js"
+import { MAX_FRAME_BYTES, parseCoordinatorRequest } from "./protocol.js"
 
-const socketPath = process.env.SSH_TOOL_COORDINATOR_SOCKET ?? "/run/ssh-tool-coordinator/coordinator.sock"
+const socketPath = resolveCoordinatorSocketPath()
 const transport = new UnixSocketCoordinatorTransport(socketPath)
 const input = createInterface({ input: process.stdin, crlfDelay: Infinity })
 let handled = false
 
 input.on("line", async (line) => {
-  if (handled || line.length > 64 * 1024) return
+  if (handled) return
+  if (Buffer.byteLength(line, "utf8") > MAX_FRAME_BYTES) {
+    handled = true
+    process.stdout.write(`${JSON.stringify({ ok: false, errorCode: "REQUEST_TOO_LARGE", message: "request exceeds limit" })}\n`)
+    input.close()
+    return
+  }
   handled = true
   try {
     const request = parseCoordinatorRequest(line)

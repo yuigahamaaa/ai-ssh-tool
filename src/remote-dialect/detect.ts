@@ -59,18 +59,25 @@ function rawExec(
   })
 }
 
-export async function probeAndDetect(client: Client, timeoutMs = 2000): Promise<DetectedDialect> {
+export async function probeAndDetect(
+  client: Client,
+  timeoutMs = 2000,
+  isActive?: () => boolean,
+): Promise<DetectedDialect> {
   const probe = await rawExec(client, PROBE_COMMAND, timeoutMs)
   const kind = classifyProbeOutput(probe.stdout + probe.stderr)
   const detected: DetectedDialect = { kind, detectedAt: Date.now() }
+  if (isActive && !isActive()) return detected
 
   if (kind === "posix") {
     const uname = await rawExec(client, "uname -s 2>/dev/null || true", timeoutMs)
+    if (isActive && !isActive()) return detected
     const u = (uname.stdout + uname.stderr).trim()
     if (u.startsWith("Darwin")) detected.sub = "darwin"
     else if (u.includes("BSD")) detected.sub = "bsd"
     else if (u.startsWith("Linux")) {
       const stat = await rawExec(client, "LC_ALL=C stat --version", timeoutMs)
+      if (isActive && !isActive()) return detected
       if (stat.code === 0 && /GNU coreutils/i.test(stat.stdout)) detected.sub = "gnu"
       else if (/BusyBox/i.test(stat.stdout + stat.stderr)) detected.sub = "busybox"
       else {

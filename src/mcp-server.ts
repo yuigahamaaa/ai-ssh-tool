@@ -22,7 +22,6 @@ import { z } from "zod"
 import { lstatSync, readFileSync } from "fs"
 import { resolve } from "path"
 import { SSHGateway } from "./gateway.js"
-import { remoteExec } from "./remote-shell.js"
 import { createRemoteFs } from "./remote-fs.js"
 import { upload, download } from "./file-transfer.js"
 import { PortForwardManager } from "./port-forwarding.js"
@@ -52,6 +51,7 @@ import { getDialect } from "./remote-dialect/index.js"
 import { psQuote, encodePS } from "./remote-dialect/powershell.js"
 import { remoteParentDir } from "./remote-path.js"
 import {
+  handleMcpExists,
   handleMcpFind,
   handleMcpGrep,
   handleMcpListDir,
@@ -61,94 +61,28 @@ import {
 import { CommandRegistryStore, type CommandExecutionMode } from "./command-registry.js"
 import { assertRemotePathAllowedWithSymlinkCheck, checkBlockedPath, checkReadOnly, validateCommand } from "./remote-tools.js"
 import { buildInfo } from "./build-info.js"
-
-interface HostConfig extends SSHHostKeyOptions {
-  host: string
-  port?: number
-  username: string
-  password?: string
-  privateKey?: string
-}
-
-interface SshConfig {
-  gateways?: HostConfig[]
-  target: HostConfig
-  timeout?: number
-}
-
-function loadConfig(): SshConfig | null {
-  const args = process.argv.slice(2)
-  let configPath: string | undefined
-  let configJson: string | undefined
-
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--config" && i + 1 < args.length) {
-      configPath = args[++i]
-    } else if (args[i] === "--config-json" && i + 1 < args.length) {
-      configJson = args[++i]
-    } else if (args[i] === "--debug") {
-      enableDebug({ label: "mcp-server" })
-    }
-  }
-
-  if (configJson) {
-    const config = JSON.parse(configJson) as SshConfig
-    if (!config.target?.host || !config.target?.username) {
-      throw new Error("Config must have target.host and target.username")
-    }
-    return config
-  }
-
-  if (configPath) {
-    const raw = readFileSync(resolve(configPath), "utf-8")
-    const config = JSON.parse(raw) as SshConfig
-    if (!config.target?.host || !config.target?.username) {
-      throw new Error("Config file must have target.host and target.username")
-    }
-    return config
-  }
-
-  return null // No default config, require profile parameter
-}
-
-/**
- * Load an optional SecurityPolicy for the MCP server from `--policy '<json>'`
- * or `--policy-file <path>`. When absent, no policy is applied (backward
- * compatible with the previous behaviour). The CLI `ssh-exec mcp` subcommand
- * forwards its arguments verbatim, so `ssh-exec mcp --policy-file policy.json`
- * works out of the box.
- */
-function loadPolicy(): SecurityPolicy | null {
-  const args = process.argv.slice(2)
-  let policyJson: string | undefined
-  let policyFile: string | undefined
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--policy" && i + 1 < args.length) policyJson = args[++i]
-    else if (args[i] === "--policy-file" && i + 1 < args.length) policyFile = args[++i]
-  }
-  const raw = policyFile ? readFileSync(resolve(policyFile), "utf-8") : policyJson
-  if (!raw) return null
-  const parsed = JSON.parse(raw) as SecurityPolicy
-  if (
-    parsed.readOnly !== undefined && typeof parsed.readOnly !== "boolean"
-    || parsed.commandWhitelist !== undefined && !Array.isArray(parsed.commandWhitelist)
-    || parsed.commandBlacklist !== undefined && !Array.isArray(parsed.commandBlacklist)
-    || parsed.maxCommandLength !== undefined && typeof parsed.maxCommandLength !== "number"
-    || parsed.blockedPaths !== undefined && !Array.isArray(parsed.blockedPaths)
-  ) {
-    throw new Error("Invalid security policy: expected { readOnly?: boolean; commandWhitelist?: string[]; commandBlacklist?: string[]; maxCommandLength?: number; blockedPaths?: string[] }")
-  }
-  if (
-    parsed.readOnly === undefined
-    && parsed.commandWhitelist === undefined
-    && parsed.commandBlacklist === undefined
-    && parsed.maxCommandLength === undefined
-    && parsed.blockedPaths === undefined
-  ) {
-    throw new Error("Invalid security policy: no recognized fields (readOnly / commandWhitelist / commandBlacklist / maxCommandLength / blockedPaths)")
-  }
-  return parsed
-}
+import { loadSecurityPolicy, loadSshConfig } from "./mcp/config.js"
+import {
+  assertLocalPathSafeForTransfer,
+  buildCwdGuidance,
+  buildHostLoadCommands,
+  profileFromInitialConfig,
+  writeRemoteFileViaSftp,
+} from "./mcp/helpers.js"
+export {
+  assertLocalPathSafeForTransfer,
+  buildCwdGuidance,
+  buildExistsCommand,
+  buildHostLoadCommands,
+  writeRemoteFileViaSftp,
+} from "./mcp/helpers.js"
+import { CoordinatorClientRegistrar, isCoordinatorEnabled } from "./coordinator/coordination-gate.js"
+import type { ClientIdentity } from "./coordinator/protocol.js"
+import { runCoordinatedTransfer } from "./coordinator/transfer-coordinator.js"
+import { executeTrustedReadOnlyCommand } from "./mcp/readonly-exec.js"
+import { registerCommandTools } from "./mcp/command-tools.js"
+import { registerBackgroundTools, registerSchedulerTools } from "./mcp/scheduler-tools.js"
+import type { McpToolContext } from "./mcp/tools-context.js"
 
 // Type for client cache entry
 interface ClientCacheEntry {
@@ -161,149 +95,17 @@ interface ClientCacheEntry {
 
 const MCP_AGENT_ID = `mcp-${randomUUID().slice(0, 8)}`
 
-/**
- * Guidance messages appended to ssh_get_cwd responses when no default cwd
- * exists for the current AI session on the target host. Extracted so the
- * empty-cwd guidance path is unit-testable without spinning up a full MCP
- * server + daemon.
- */
-export function buildCwdGuidance(virtualCwd: string | null | undefined): string[] {
-  return virtualCwd
-    ? []
-    : ["当前 host 上未查询到默认 cwd：可能尚未调用过 ssh_cd，或 MCP server 重启导致会话身份变化（虚拟 cwd 按 AI 会话隔离）。需要时重新调用 ssh_cd 设置。"]
-}
-
-/**
- * Reject local transfer roots that are symbolic links. Without this, an
- * upload would follow the link and ship the linked file's contents to the
- * remote host, and a download would follow the link and overwrite the
- * linked target — both letting a pre-planted symlink redirect the transfer.
- * Missing paths are allowed (a download destination that does not exist
- * yet, or an upload source that will error naturally). Only the MCP layer
- * enforces this; CLI transfers keep their existing behaviour.
- */
-export function assertLocalPathSafeForTransfer(localPath: string, operation: string): void {
-  try {
-    if (lstatSync(localPath).isSymbolicLink()) {
-      throw new Error(`${operation} local path is a symbolic link: ${localPath}. Use the real path, or set skip_symlinks to skip symlinks instead.`)
-    }
-  } catch (err: any) {
-    if (err?.code === "ENOENT") return
-    throw err
-  }
-}
-
-/** SFTP 递归 mkdir（逐级；已存在则忽略；盘符段跳过）。 */
-async function sftpMkdirP(client: any, dir: string): Promise<void> {
-  if (!dir || dir === "/") return
-  const sftp = await new Promise<any>((resolve, reject) => {
-    client.sftp((err: any, s: any) => (err ? reject(err) : resolve(s)))
-  })
-  try {
-    const parts = dir.split("/").filter(Boolean)
-    let cur = dir.startsWith("/") ? "/" : ""
-    for (const part of parts) {
-      if (/^[A-Za-z]:$/.test(part)) {
-        cur = part
-        continue
-      }
-      cur = cur === "/" ? `/${part}` : cur ? `${cur}/${part}` : part
-      await new Promise<void>((resolve, reject) => {
-        sftp.mkdir(cur, (err: any) => {
-          if (!err) return resolve()
-          sftp.stat(cur, (statErr: any, st: any) => {
-            if (!statErr && typeof st?.isDirectory === "function" && st.isDirectory()) return resolve()
-            reject(err)
-          })
-        })
-      })
-    }
-  } finally {
-    try { sftp.end() } catch { /* best-effort */ }
-  }
-}
-
-/**
- * Write a remote file via SFTP (create parent dirs + writeFile). Replaces
- * the `echo <b64> | base64 -d > path` pipeline: no ARG_MAX limit, no
- * dependence on remote base64, and works on Windows OpenSSH.
- */
-export async function writeRemoteFileViaSftp(
-  client: any,
-  path: string,
-  content: string | Buffer,
-  mode?: string,
-): Promise<void> {
-  await sftpMkdirP(client, remoteParentDir(path))
-  const fs = await createRemoteFs(client)
-  try {
-    await fs.writeFile(path, content, mode ? { mode: parseInt(assertOctalMode(mode), 8) } : undefined)
-  } finally {
-    try { fs.close() } catch { /* preserve the result of the write */ }
-  }
-}
-
-/**
- * Build a remote "path exists" probe for the session's dialect.
- * posix: `test -e` (byte-identical without a sessionKey).
- * powershell: `Test-Path -LiteralPath` (no glob expansion, `''` doubling).
- * cmd: `if exist` fallback.
- */
-export function buildExistsCommand(path: string, sessionKey?: string): string {
-  switch (getDialect(sessionKey).kind) {
-    case "powershell":
-      return `if (Test-Path -LiteralPath ${psQuote(path)}) { 'exists' } else { 'not_found' }`
-    case "cmd":
-      // cmd 只认双引号（单引号会被当成路径字面量的一部分，永远 not_found）；
-      // Windows 路径禁止 " 字符，无需内层转义。
-      return `if exist "${path}" (echo exists) else (echo not_found)`
-    default:
-      return `test -e ${shellQuote(path)} && echo "exists" || echo "not_found"`
-  }
-}
-
-/**
- * Build portable host-load commands for the session's dialect.
- * posix: Linux /proc fallback to BSD sysctl/vm_stat; process count via `ps -e`.
- * powershell: CIM Win32_OperatingSystem (boot time / memory) + process count.
- * cmd: 无原生负载命令，显式调 powershell -EncodedCommand（避免 cmd /c 内层
- *       双引号转义问题）；PS 不可用时命令 code=1，调用方按已有逻辑降级。
- */
-export function buildHostLoadCommands(sessionKey?: string): { uptime: string; memory: string; proc: string } {
-  const kind = getDialect(sessionKey).kind
-  if (kind === "powershell") {
-    return {
-      uptime: "(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString()",
-      memory: "Get-CimInstance Win32_OperatingSystem | Select-Object TotalVisibleMemorySize,FreePhysicalMemory | Format-List",
-      proc: "(Get-Process | Measure-Object).Count",
-    }
-  }
-  if (kind === "cmd") {
-    const ps = (script: string) => `powershell -NoProfile -EncodedCommand ${encodePS(script)}`
-    return {
-      uptime: ps("(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString()"),
-      memory: ps("Get-CimInstance Win32_OperatingSystem | Select-Object TotalVisibleMemorySize,FreePhysicalMemory | Format-List"),
-      proc: ps("(Get-Process | Measure-Object).Count"),
-    }
-  }
-  return {
-    uptime: "cat /proc/loadavg 2>/dev/null || sysctl -n vm.loadavg",
-    memory: "cat /proc/meminfo 2>/dev/null | head -n 8 || vm_stat | head -n 8",
-    proc: "ps -e -o comm 2>/dev/null | wc -l || ps aux --no-headers | wc -l",
-  }
-}
-
 async function main() {
   checkDeps()
 
-  const initialConfig = loadConfig()
+  const initialConfig = loadSshConfig()
 
   const gw = new SSHGateway({
     connectionTimeout: initialConfig?.timeout ?? 15000,
     maxSessions: 10, // Allow more concurrent sessions
   })
 
-  const policy = loadPolicy()
+  const policy = loadSecurityPolicy()
   if (policy) {
     log("mcp", `Security policy enabled: ${JSON.stringify(policy)}`)
   }
@@ -366,36 +168,7 @@ async function main() {
     } else if (profileJson) {
       profile = JSON.parse(profileJson) as SSHProfile
     } else if (initialConfig) {
-      profile = {
-        id: "default",
-        name: "default",
-        chain: [
-          ...(initialConfig.gateways || []).map((g: HostConfig) => ({
-            name: g.host,
-            host: g.host,
-            port: g.port ?? 22,
-            strictHostKeyChecking: g.strictHostKeyChecking,
-            knownHostsPath: g.knownHostsPath,
-            auth: {
-              username: g.username,
-              password: g.password,
-              privateKey: g.privateKey,
-            },
-          })),
-          {
-            name: initialConfig.target.host,
-            host: initialConfig.target.host,
-            port: initialConfig.target.port ?? 22,
-            strictHostKeyChecking: initialConfig.target.strictHostKeyChecking,
-            knownHostsPath: initialConfig.target.knownHostsPath,
-            auth: {
-              username: initialConfig.target.username,
-              password: initialConfig.target.password,
-              privateKey: initialConfig.target.privateKey,
-            },
-          },
-        ],
-      } as SSHProfile
+      profile = profileFromInitialConfig(initialConfig)
     } else {
       throw new Error("Must provide either profile_name, profile_file, profile_json, or initial config")
     }
@@ -468,14 +241,14 @@ async function main() {
     }
   }
 
-  async function transferTimeout(client: Client, path: string, timeout?: number): Promise<number | undefined> {
+  async function transferDeadline(client: Client, path: string, timeout?: number): Promise<TransferDeadline | undefined> {
     if (timeout === undefined) {
       await assertRemotePathAllowedWithSymlinkCheck(client, path, policy ?? undefined)
       return undefined
     }
     const deadline = new TransferDeadline(timeout)
     await deadline.run("SFTP path policy check", signal => assertRemotePathAllowedWithSymlinkCheck(client, path, policy ?? undefined, signal))
-    return deadline.remaining("File transfer")
+    return deadline
   }
 
   // A delayed failure from an old operation must not evict its replacement.
@@ -532,6 +305,15 @@ async function main() {
   }
 
   const daemonClient = new DaemonClient()
+  const coordinationEnabled = isCoordinatorEnabled()
+  const coordinatorIdentity: ClientIdentity = {
+    clientId: randomUUID(),
+    installationId: randomUUID(),
+    operatorLabel: "mcp-server",
+    sshUser: "unknown",
+    toolVersion: buildInfo.version || "ssh-tool",
+  }
+  const coordinatorRegistrar = new CoordinatorClientRegistrar(coordinatorIdentity, 1000)
   let handlingFatal = false
   // P2-8: wrapTool converts uncaught handler errors into a structured MCP
   // error envelope so the agent sees a real error response (not a hung
@@ -698,28 +480,7 @@ async function main() {
     } else if (profileJson) {
       profile = JSON.parse(profileJson) as SSHProfile
     } else if (initialConfig) {
-      profile = {
-        id: "default",
-        name: "default",
-        chain: [
-          ...(initialConfig.gateways || []).map((g: HostConfig) => ({
-            name: g.host,
-            host: g.host,
-            port: g.port ?? 22,
-            strictHostKeyChecking: g.strictHostKeyChecking,
-            knownHostsPath: g.knownHostsPath,
-            auth: { username: g.username, password: g.password, privateKey: g.privateKey },
-          })),
-          {
-            name: initialConfig.target.host,
-            host: initialConfig.target.host,
-            port: initialConfig.target.port ?? 22,
-            strictHostKeyChecking: initialConfig.target.strictHostKeyChecking,
-            knownHostsPath: initialConfig.target.knownHostsPath,
-            auth: { username: initialConfig.target.username, password: initialConfig.target.password, privateKey: initialConfig.target.privateKey },
-          },
-        ],
-      } as SSHProfile
+      profile = profileFromInitialConfig(initialConfig)
     } else {
       throw new Error("Must provide profile_name, profile_file, profile_json, or initial config")
     }
@@ -740,172 +501,22 @@ async function main() {
     }
   }
 
-  const commandExecutionSchema = z.object({
-    mode: z.enum(["exec", "schedule", "background"]).optional().describe("How to run this command by default: background (default), schedule, or exec"),
-    intent: z.enum(["inspect", "search", "test", "build", "install", "server", "deploy", "migration", "cleanup", "custom"]).optional().describe("Scheduler intent"),
-    cost: z.enum(["tiny", "small", "medium", "large", "exclusive"]).optional().describe("Estimated scheduler cost"),
-  })
+  const ctx: McpToolContext = {
+    server,
+    wrapTool,
+    daemonClient,
+    commandRegistry,
+    scheduleCommand,
+    formatScheduleDecisionForAgent,
+    withDecisionCwdState,
+    buildCwdState,
+    withReconnect,
+    getProfileForScheduler,
+    commandRegistryResponse,
+    MCP_AGENT_ID,
+  }
 
-  // --- Project command registry ---
-  server.tool(
-    "ssh_command_list",
-    "List saved recipes before reusing a project command.",
-    {
-      project: z.string().optional().describe("Project name to filter by"),
-    },
-    wrapTool("ssh_command_list", async ({ project }) => {
-      return commandRegistryResponse({
-        project: project ?? null,
-        commands: commandRegistry.list(project),
-      }, [
-        "If the command you need is missing, register it with ssh_command_register after you determine the right command/cwd/execution mode.",
-      ])
-    }),
-  )
-
-  server.tool(
-    "ssh_command_get",
-    "Get one saved command by project and name.",
-    {
-      project: z.string().describe("Project name"),
-      name: z.string().describe("Command recipe name"),
-    },
-    wrapTool("ssh_command_get", async ({ project, name }) => {
-      const command = commandRegistry.get(project, name)
-      if (!command) {
-        return commandRegistryResponse({ project, name, command: null }, [
-          "No saved command found. If you discover the correct command, save it with ssh_command_register.",
-        ])
-      }
-      return commandRegistryResponse({ command }, [
-        "You can run this yourself with the appropriate SSH tool, or call ssh_command_run with run_mode=managed to let ssh-tool submit it and manage logs.",
-      ])
-    }),
-  )
-
-  server.tool(
-    "ssh_command_register",
-    "Save or replace a project command recipe.",
-    {
-      project: z.string().describe("Project name, e.g. repository or service name"),
-      name: z.string().describe("Stable command recipe name within the project"),
-      description: z.string().optional().describe("Short human-readable description"),
-      command: z.string().describe("Shell command to run"),
-      cwd: z.string().optional().describe("Working directory for this command"),
-      execution: commandExecutionSchema.optional().describe("Default execution metadata"),
-    },
-    wrapTool("ssh_command_register", async ({ project, name, description, command, cwd, execution }) => {
-      const saved = commandRegistry.register({ project, name, description, command, cwd, execution })
-      return commandRegistryResponse({ command: saved }, [
-        "Saved. Next time, call ssh_command_list or ssh_command_get before reconstructing this command from memory.",
-      ])
-    }),
-  )
-
-  server.tool(
-    "ssh_command_update",
-    "Update an existing command recipe.",
-    {
-      project: z.string().describe("Project name"),
-      name: z.string().describe("Command recipe name"),
-      description: z.string().optional().describe("Replacement description"),
-      command: z.string().optional().describe("Replacement shell command"),
-      cwd: z.string().optional().describe("Replacement working directory"),
-      execution: commandExecutionSchema.optional().describe("Execution metadata patch"),
-    },
-    wrapTool("ssh_command_update", async ({ project, name, description, command, cwd, execution }) => {
-      const updated = commandRegistry.update(project, name, { description, command, cwd, execution })
-      if (!updated) {
-        return commandRegistryResponse({ project, name, command: null, updated: false }, [
-          "No saved command found to update. Use ssh_command_register to create it.",
-        ])
-      }
-      return commandRegistryResponse({ command: updated, updated: true }, [
-        "Updated. Future agents should use ssh_command_get/list rather than stale conversation memory.",
-      ])
-    }),
-  )
-
-  server.tool(
-    "ssh_command_delete",
-    "Delete an obsolete saved project command recipe.",
-    {
-      project: z.string().describe("Project name"),
-      name: z.string().describe("Command recipe name"),
-    },
-    wrapTool("ssh_command_delete", async ({ project, name }) => {
-      const deleted = commandRegistry.delete(project, name)
-      return commandRegistryResponse({ project, name, deleted }, [
-        deleted
-          ? "Deleted. If a replacement command exists, register it with ssh_command_register."
-          : "No saved command existed for this project + name.",
-      ])
-    }),
-  )
-
-  server.tool(
-    "ssh_command_run",
-    "Run a saved command through the scheduler, or use lookup to inspect it.",
-    {
-      project: z.string().describe("Project name"),
-      name: z.string().describe("Command recipe name"),
-      run_mode: z.enum(["managed", "lookup"]).optional().describe("managed submits (default), lookup only reads."),
-      execution_mode: z.enum(["exec", "schedule", "background"]).optional().describe("Override the saved execution mode for this run"),
-      reason: z.string().optional().describe("Why you are running this saved command"),
-      urgency: z.enum(["low", "normal", "high", "urgent"]).optional().describe("Urgency"),
-      if_busy: z.enum(["run_anyway", "wait", "queue", "fail"]).optional().describe("When host is busy. run_anyway still queues at capacity or on lock conflict."),
-      force: z.boolean().optional().describe("Force risky commands"),
-      timeout: z.number().optional().describe("Timeout in ms"),
-      profile_name: z.string().optional().describe("Profile name"),
-      profile_json: z.string().optional().describe("Profile JSON"),
-      profile_file: z.string().optional().describe("Profile file path"),
-    },
-    wrapTool("ssh_command_run", async (params) => {
-      const command = commandRegistry.get(params.project, params.name)
-      if (!command) {
-        return commandRegistryResponse({ project: params.project, name: params.name, command: null, run: null }, [
-          "No saved command found. Use ssh_command_list to inspect available commands or ssh_command_register after discovering the right command.",
-        ])
-      }
-      if (params.run_mode === "lookup") {
-        return commandRegistryResponse({ command, run: null }, [
-          "Lookup only. You may execute this manually with ssh_exec, ssh_schedule, or ssh_exec_background, or call ssh_command_run with run_mode=managed.",
-        ])
-      }
-
-      const executionMode = (params.execution_mode ?? command.execution.mode) as CommandExecutionMode
-      const decision = await scheduleCommand({
-        command: command.command,
-        cwd: command.cwd,
-        scheduler: "auto",
-        reason: params.reason ?? `Saved command ${command.project}/${command.name}: ${command.description ?? command.command}`,
-        intent: command.execution.intent,
-        cost: command.execution.cost,
-        urgency: params.urgency as TaskUrgency | undefined,
-        if_busy: params.if_busy,
-        force: params.force,
-        timeout: params.timeout,
-        background: executionMode === "background",
-        submitOnly: executionMode === "schedule",
-        profile_name: params.profile_name,
-        profile_json: params.profile_json,
-        profile_file: params.profile_file,
-      })
-      const enrichedDecision = withDecisionCwdState(decision)
-      return commandRegistryResponse({
-        command,
-        run: {
-          mode: executionMode,
-          managed: true,
-          decision: enrichedDecision,
-          taskId: enrichedDecision.taskId ?? null,
-        },
-      }, [
-        "Managed run submitted. Do not rerun this command if it is queued or still running; use ssh_exec_status, ssh_wait_task, or ssh_queue_status with the taskId.",
-        "Logs are managed by ssh-tool scheduler output paths; use ssh_exec_status to inspect tails or full output.",
-      ])
-    }),
-  )
+  registerCommandTools(ctx)
 
   // --- Remote execution ---
   server.tool(
@@ -952,6 +563,12 @@ async function main() {
   ))
 
   // --- File operations ---
+  // MCP read-only file tools execute internally constructed, safely quoted
+  // templates through the same session dialect they were built for, via the
+  // trusted internal read-only path (no scheduler classifier force).
+  const readOnlyExecFor = (sessionKey?: string) => (client: Client, command: string, options?: { timeout?: number }) =>
+    executeTrustedReadOnlyCommand(client, command, { timeout: options?.timeout, sessionKey })
+
   server.tool(
     "ssh_read_file",
     "Read numbered remote text lines. Page with offset/limit. For binary or exact copies use ssh_download.",
@@ -959,16 +576,25 @@ async function main() {
       path: z.string().describe("File path on remote server"),
       offset: z.number().optional().describe("Start line (0-based)"),
       limit: z.number().optional().describe("Max lines to read"),
+      strict: z.boolean().optional().describe("Use strict POSIX fallback for limited headerless environments"),
       profile_name: z.string().optional().describe("Profile name or alias"),
       profile_json: z.string().optional().describe("Inline profile JSON"),
       profile_file: z.string().optional().describe("Local profile JSON path"),
     },
-    wrapTool("ssh_read_file", async ({ path, offset, limit, profile_name, profile_json, profile_file }) => {
+    wrapTool("ssh_read_file", async ({ path, offset, limit, strict, profile_name, profile_json, profile_file }) => {
       assertPathAllowed(path)
-      const result = await withReconnect(profile_name, profile_json, profile_file, async (client) => {
+      const result = await withReconnect(profile_name, profile_json, profile_file, async (client, sessionKey) => {
         await assertRemotePathAllowedWithSymlinkCheck(client, path, policy ?? undefined)
         const pageSize = limit ?? (process.env.SSH_TOOL_MCP_RESPONSE === "compact" ? 200 : undefined)
-        return handleMcpReadFile({ client, remoteExec, path, offset, limit: pageSize })
+        return handleMcpReadFile({
+          client,
+          remoteExec: readOnlyExecFor(sessionKey),
+          path,
+          offset,
+          limit: pageSize,
+          strict,
+          kind: getDialect(sessionKey).kind,
+        })
       })
       return { content: [{ type: "text" as const, text: jsonText(result) }] }
     },
@@ -1017,9 +643,15 @@ async function main() {
     },
     wrapTool("ssh_list_dir", async ({ path, show_hidden, profile_name, profile_json, profile_file }) => {
       assertPathAllowed(path)
-      const result = await withReconnect(profile_name, profile_json, profile_file, async (client) => {
+      const result = await withReconnect(profile_name, profile_json, profile_file, async (client, sessionKey) => {
         await assertRemotePathAllowedWithSymlinkCheck(client, path, policy ?? undefined)
-        return handleMcpListDir({ client, remoteExec, path, showHidden: Boolean(show_hidden) })
+        return handleMcpListDir({
+          client,
+          remoteExec: readOnlyExecFor(sessionKey),
+          path,
+          showHidden: Boolean(show_hidden),
+          kind: getDialect(sessionKey).kind,
+        })
       })
       return { content: [{ type: "text" as const, text: jsonText(result) }] }
     },
@@ -1038,10 +670,14 @@ async function main() {
       assertPathAllowed(path)
       const result = await withReconnect(profile_name, profile_json, profile_file, async (client, sessionKey) => {
         await assertRemotePathAllowedWithSymlinkCheck(client, path, policy ?? undefined)
-        return remoteExec(client, buildExistsCommand(path, sessionKey), { timeout: 5000, sessionKey })
+        return handleMcpExists({
+          client,
+          remoteExec: readOnlyExecFor(sessionKey),
+          path,
+          sessionKey,
+        })
       })
-      const exists = result.stdout.trim() === "exists"
-      return { content: [{ type: "text" as const, text: jsonText(mcpEnvelope("file_result", { path, exists, raw: result.stdout.trim() })) }] }
+      return { content: [{ type: "text" as const, text: jsonText(result) }] }
     },
   ))
 
@@ -1056,9 +692,14 @@ async function main() {
     },
     wrapTool("ssh_stat", async ({ path, profile_name, profile_json, profile_file }) => {
       assertPathAllowed(path)
-      const result = await withReconnect(profile_name, profile_json, profile_file, async (client) => {
+      const result = await withReconnect(profile_name, profile_json, profile_file, async (client, sessionKey) => {
         await assertRemotePathAllowedWithSymlinkCheck(client, path, policy ?? undefined)
-        return handleMcpStat({ client, remoteExec, path })
+        return handleMcpStat({
+          client,
+          remoteExec: readOnlyExecFor(sessionKey),
+          path,
+          kind: getDialect(sessionKey).kind,
+        })
       })
       return { content: [{ type: "text" as const, text: jsonText(result) }] }
     },
@@ -1078,9 +719,17 @@ async function main() {
     },
     wrapTool("ssh_grep", async ({ pattern, path, glob, case_insensitive, profile_name, profile_json, profile_file }) => {
       assertPathAllowed(path)
-      const result = await withReconnect(profile_name, profile_json, profile_file, async (client) => {
+      const result = await withReconnect(profile_name, profile_json, profile_file, async (client, sessionKey) => {
         await assertRemotePathAllowedWithSymlinkCheck(client, path, policy ?? undefined)
-        return handleMcpGrep({ client, remoteExec, pattern, path, glob, caseInsensitive: Boolean(case_insensitive) })
+        return handleMcpGrep({
+          client,
+          remoteExec: readOnlyExecFor(sessionKey),
+          pattern,
+          path,
+          glob,
+          caseInsensitive: Boolean(case_insensitive),
+          kind: getDialect(sessionKey).kind,
+        })
       })
       return { content: [{ type: "text" as const, text: jsonText(result) }] }
     },
@@ -1100,9 +749,17 @@ async function main() {
     },
     wrapTool("ssh_find", async ({ path, name, type, max_depth, profile_name, profile_json, profile_file }) => {
       assertPathAllowed(path)
-      const result = await withReconnect(profile_name, profile_json, profile_file, async (client) => {
+      const result = await withReconnect(profile_name, profile_json, profile_file, async (client, sessionKey) => {
         await assertRemotePathAllowedWithSymlinkCheck(client, path, policy ?? undefined)
-        return handleMcpFind({ client, remoteExec, path, name, type, maxDepth: max_depth })
+        return handleMcpFind({
+          client,
+          remoteExec: readOnlyExecFor(sessionKey),
+          path,
+          name,
+          type,
+          maxDepth: max_depth,
+          kind: getDialect(sessionKey).kind,
+        })
       })
       return { content: [{ type: "text" as const, text: jsonText(result) }] }
     },
@@ -1122,31 +779,73 @@ async function main() {
       encoding: z.enum(["auto", "utf8", "gbk", "latin1"]).optional().describe("Target encoding for text conversion only."),
       source_encoding: z.enum(["auto", "utf8", "gbk", "latin1"]).optional().describe("Text source encoding (auto assumes UTF-8)."),
       timeout: z.number().positive().optional().describe("Overall transfer deadline in milliseconds"),
+      force: z.boolean().optional().describe("Override an active coordination conflict after user confirmation"),
       profile_name: z.string().optional().describe("Profile name or alias"),
       profile_json: z.string().optional().describe("Inline profile JSON"),
       profile_file: z.string().optional().describe("Local profile JSON path"),
     },
-    wrapTool("ssh_upload", async ({ local_path, remote_path, compression_level, overwrite, skip_symlinks, line_ending, encoding, source_encoding, timeout, profile_name, profile_json, profile_file }) => {
+    wrapTool("ssh_upload", async ({ local_path, remote_path, compression_level, overwrite, skip_symlinks, line_ending, encoding, source_encoding, timeout, force, profile_name, profile_json, profile_file }) => {
       assertWriteAllowed("upload")
       assertPathAllowed(remote_path)
       if (!skip_symlinks) assertLocalPathSafeForTransfer(local_path, "upload")
-      const result = await withReconnect(profile_name, profile_json, profile_file, async (client, sessionKey) => {
-        const remaining = await transferTimeout(client, remote_path, timeout)
-        return upload(client, local_path, remote_path, {
-          compressionLevel: compression_level,
-          overwrite: overwrite as any,
-          skipSymlinks: skip_symlinks,
-          lineEnding: line_ending as any,
-          encoding: encoding as any,
-          sourceEncoding: source_encoding as any,
+      const outcome = await withReconnect(profile_name, profile_json, profile_file, async (client, sessionKey) => {
+        const deadline = await transferDeadline(client, remote_path, timeout)
+        return runCoordinatedTransfer({
+          enabled: coordinationEnabled,
+          client,
           sessionKey,
-          timeout: remaining,
+          identity: coordinatorIdentity,
+          registrar: coordinatorRegistrar,
+          registrationKey: sessionKey ?? "unknown",
+          direction: "upload",
+          remotePath: remote_path,
+          force,
+          timeoutMs: timeout,
+          budget: deadline,
+          execute: (remainingMs) => upload(client, local_path, remote_path, {
+            compressionLevel: compression_level,
+            overwrite: overwrite as any,
+            skipSymlinks: skip_symlinks,
+            lineEnding: line_ending as any,
+            encoding: encoding as any,
+            sourceEncoding: source_encoding as any,
+            sessionKey,
+            timeout: remainingMs ?? timeout,
+          }),
         })
       }, "never")
+      if (outcome.status === "needs_confirmation") {
+        return {
+          content: [{
+            type: "text" as const,
+            text: jsonText({
+              ok: false,
+              kind: "transfer_result",
+              error: outcome.reason,
+              data: {
+                action: "needs_confirmation",
+                success: false,
+                direction: "upload",
+                requestedPath: remote_path,
+                reason: outcome.reason,
+                summary: outcome.summary,
+                coordination: outcome.coordination,
+                conflicts: outcome.conflicts ?? outcome.coordination.conflicts ?? [],
+              },
+              agentGuidance: [
+                "Coordination conflict detected. Nothing was transferred. Ask the user, then retry with force=true if confirmed.",
+              ],
+            }),
+          }],
+        }
+      }
+      const result = outcome.result
+      const guidance = guidanceForTransferResult("upload", result)
+      if (result.coordination?.warning) guidance.push(result.coordination.warning)
       return {
         content: [{
           type: "text" as const,
-          text: jsonText(mcpEnvelope("transfer_result", result, guidanceForTransferResult("upload", result))),
+          text: jsonText(mcpEnvelope("transfer_result", result, guidance)),
         }],
       }
     },
@@ -1165,197 +864,74 @@ async function main() {
       encoding: z.enum(["auto", "utf8", "gbk", "latin1"]).optional().describe("Target encoding for text conversion only."),
       source_encoding: z.enum(["auto", "utf8", "gbk", "latin1"]).optional().describe("Text source encoding (auto assumes UTF-8)."),
       timeout: z.number().positive().optional().describe("Overall transfer deadline in milliseconds"),
+      force: z.boolean().optional().describe("Override an active coordination conflict after user confirmation"),
       profile_name: z.string().optional().describe("Profile name or alias"),
       profile_json: z.string().optional().describe("Inline profile JSON"),
       profile_file: z.string().optional().describe("Local profile JSON path"),
     },
-    wrapTool("ssh_download", async ({ remote_path, local_path, compression_level, overwrite, skip_symlinks, line_ending, encoding, source_encoding, timeout, profile_name, profile_json, profile_file }) => {
+    wrapTool("ssh_download", async ({ remote_path, local_path, compression_level, overwrite, skip_symlinks, line_ending, encoding, source_encoding, timeout, force, profile_name, profile_json, profile_file }) => {
       assertPathAllowed(remote_path)
       assertLocalPathSafeForTransfer(local_path, "download")
-      const result = await withReconnect(profile_name, profile_json, profile_file, async (client, sessionKey) => {
-        const remaining = await transferTimeout(client, remote_path, timeout)
-        return download(client, remote_path, local_path, {
-          compressionLevel: compression_level,
-          overwrite: overwrite as any,
-          skipSymlinks: skip_symlinks,
-          lineEnding: line_ending as any,
-          encoding: encoding as any,
-          sourceEncoding: source_encoding as any,
+      const outcome = await withReconnect(profile_name, profile_json, profile_file, async (client, sessionKey) => {
+        const deadline = await transferDeadline(client, remote_path, timeout)
+        return runCoordinatedTransfer({
+          enabled: coordinationEnabled,
+          client,
           sessionKey,
-          timeout: remaining,
+          identity: coordinatorIdentity,
+          registrar: coordinatorRegistrar,
+          registrationKey: sessionKey ?? "unknown",
+          direction: "download",
+          remotePath: remote_path,
+          force,
+          timeoutMs: timeout,
+          budget: deadline,
+          execute: (remainingMs) => download(client, remote_path, local_path, {
+            compressionLevel: compression_level,
+            overwrite: overwrite as any,
+            skipSymlinks: skip_symlinks,
+            lineEnding: line_ending as any,
+            encoding: encoding as any,
+            sourceEncoding: source_encoding as any,
+            sessionKey,
+            timeout: remainingMs ?? timeout,
+          }),
         })
       }, "never")
-      return {
-        content: [{
-          type: "text" as const,
-          text: jsonText(mcpEnvelope("transfer_result", result, guidanceForTransferResult("download", result))),
-        }],
-      }
-    },
-  ))
-
-  // --- Background execution ---
-  server.tool(
-    "ssh_exec_background",
-    "Start long jobs or services. Track taskId via ssh_exec_status. Never resubmit queued jobs.",
-    {
-      command: z.string().describe("Command to execute in background"),
-      cwd: z.string().optional().describe("Working directory"),
-      profile_name: z.string().optional().describe("Profile name or alias"),
-      profile_json: z.string().optional().describe("Inline profile JSON"),
-      profile_file: z.string().optional().describe("Local profile JSON path"),
-    },
-    wrapTool("ssh_exec_background", async ({ command, cwd, profile_name, profile_json, profile_file }) => {
-      const decision = await scheduleCommand({
-        command,
-        cwd,
-        scheduler: "auto",
-        background: true,
-        profile_name,
-        profile_json,
-        profile_file,
-      })
-      return { content: [{ type: "text" as const, text: formatScheduleDecisionForAgent(decision) }] }
-    },
-  ))
-
-  server.tool(
-    "ssh_exec_status",
-    "Check a task. Use status for progress only, tail for diagnostics and full for complete available logs.",
-    {
-      task_id: z.string().describe("Scheduler task ID"),
-      mode: z.enum(["tail", "full", "status"]).optional().describe("tail (default), full or status without output"),
-    },
-    wrapTool("ssh_exec_status", async ({ task_id, mode }) => {
-      await daemonClient.ensureDaemon()
-      const statusResp = await daemonClient.getTaskStatus(task_id)
-      if (!statusResp.ok) {
-        return { content: [{ type: "text" as const, text: jsonText(mcpErrorEnvelope("task_status", (statusResp as any).error)) }] }
-      }
-
-      if (mode === "status") {
-        const task = statusResp.data as ScheduledTask
-        const guidance = task.status === "completed" && !task.outputIncomplete ? [] : guidanceForTaskStatus(task)
-        return { content: [{ type: "text" as const, text: jsonText(mcpEnvelope("task_status",
-          { task: statusSummary(task), mode }, guidance), false) }] }
-      }
-      const outputResp = await daemonClient.getTaskOutput(task_id, mode)
-      if (!outputResp.ok) {
-        return { content: [{ type: "text" as const, text: jsonText(mcpErrorEnvelope("task_status", (outputResp as any).error)) }] }
-      }
-
-      const result = {
-        task: statusResp.data as any,
-        output: outputResp.data as any,
-        cwdState: buildCwdState({
-          effectiveCwd: (statusResp.data as any).effectiveCwd,
-          virtualCwd: (statusResp.data as any).cwdSource === "virtual" ? (statusResp.data as any).effectiveCwd : undefined,
-          source: (statusResp.data as any).cwdSource ?? "none",
-        }),
-      }
-      return {
-        content: [{
-          type: "text" as const,
-          text: jsonText(mcpEnvelope("task_status", result, guidanceForTaskStatus(result.task, result.output)), undefined, mode === "full"),
-        }],
-      }
-    },
-  ))
-
-  server.tool(
-    "ssh_exec_cancel",
-    "Cancel a running background task.",
-    {
-      task_id: z.string().describe("Task ID to cancel"),
-    },
-    wrapTool("ssh_exec_cancel", async ({ task_id }) => {
-      await daemonClient.ensureDaemon()
-      const resp = await daemonClient.cancelTask(task_id, { id: MCP_AGENT_ID, clientType: "mcp" })
-      if (!resp.ok) {
-        return { content: [{ type: "text" as const, text: jsonText(mcpErrorEnvelope("cancel_result", (resp as any).error)) }] }
-      }
-      const { cancelled, persistenceError } = resp.data as { cancelled: boolean; persistenceError?: string }
-      return {
-        content: [{
-          type: "text" as const,
-          text: jsonText(mcpEnvelope(
-            "cancel_result",
-            { taskId: task_id, cancelled, persistenceError },
-            persistenceError
-              ? ["Cancellation could not be confirmed on disk. Check the original taskId before submitting replacement work."]
-              : cancelled
-              ? ["Task was cancelled. Check ssh_queue_status before starting replacement heavy work."]
-              : ["Task was not cancelled. It may be missing, already finished, or the running process could not be cancelled; call ssh_exec_status for the same taskId when unsure."],
-          )),
-        }],
-      }
-    },
-  ))
-
-  server.tool(
-    "ssh_cleanup_outputs",
-    "Clean old scheduler output files. Running and queued task outputs are protected.",
-    {},
-    wrapTool("ssh_cleanup_outputs", async () => {
-      await daemonClient.ensureDaemon()
-      const resp = await daemonClient.cleanupOutputs()
-      if (!resp.ok) {
-        return { content: [{ type: "text" as const, text: jsonText(mcpErrorEnvelope("cleanup_result", (resp as any).error)) }] }
-      }
-      return { content: [{ type: "text" as const, text: jsonText(mcpEnvelope("cleanup_result", resp.data)) }] }
-    },
-  ))
-
-  server.tool(
-    "ssh_list_tasks",
-    "List all SSH tasks (both regular exec and background tasks).",
-    {
-      hostname: z.string().optional().describe("Filter tasks by remote hostname"),
-    },
-    wrapTool("ssh_list_tasks", async ({ hostname }) => {
-      await daemonClient.ensureDaemon()
-      const resp = await daemonClient.queueStatus({ hostId: hostname })
-      if (!resp.ok) {
-        return { content: [{ type: "text" as const, text: jsonText(mcpErrorEnvelope("queue_status", (resp as any).error)) }] }
-      }
-      return { content: [{ type: "text" as const, text: jsonText(mcpEnvelope("queue_status", resp.data)) }] }
-    },
-  ))
-
-  // --- Host load monitoring ---
-  server.tool(
-    "ssh_get_host_load",
-    "Get remote CPU, memory, process count and scheduler state.",
-    {
-      profile_name: z.string().optional().describe("Profile name or alias"),
-      profile_json: z.string().optional().describe("Inline profile JSON"),
-      profile_file: z.string().optional().describe("Local profile JSON path"),
-    },
-    wrapTool("ssh_get_host_load", async ({ profile_name, profile_json, profile_file }) => {
-      const profile = await getProfileForScheduler(profile_name, profile_json, profile_file)
-      const target = profile.chain[profile.chain.length - 1]
-      const targetKey = targetIdentityHash({ host: target.host, port: target.port, username: target.auth.username })
-      const loadInfo = await withReconnect(profile_name, profile_json, profile_file, async (client, sessionKey) => {
-        // hostname comes from the profile (not ssh2 private-field reflection),
-        // and scheduler state is keyed by the target identity hash — querying
-        // with the raw hostname would always return an empty scheduler view.
-        const hostname = target.host
-        const cmds = buildHostLoadCommands(sessionKey)
-
-        const uptimeResult = await remoteExec(client, cmds.uptime, { timeout: 10000, sessionKey })
-        const memResult = await remoteExec(client, cmds.memory, { timeout: 10000, sessionKey })
-        const procResult = await remoteExec(client, cmds.proc, { timeout: 10000, sessionKey })
-        const queueResp = await daemonClient.queueStatus({ hostId: targetKey })
+      if (outcome.status === "needs_confirmation") {
         return {
-          hostname,
-          targetHostId: targetKey,
-          uptime: uptimeResult.stdout.trim(),
-          memory: memResult.stdout.trim(),
-          processCount: procResult.stdout.trim(),
-          scheduler: queueResp.ok ? queueResp.data : { error: (queueResp as any).error },
+          content: [{
+            type: "text" as const,
+            text: jsonText({
+              ok: false,
+              kind: "transfer_result",
+              error: outcome.reason,
+              data: {
+                action: "needs_confirmation",
+                success: false,
+                direction: "download",
+                requestedPath: remote_path,
+                reason: outcome.reason,
+                summary: outcome.summary,
+                coordination: outcome.coordination,
+                conflicts: outcome.conflicts ?? outcome.coordination.conflicts ?? [],
+              },
+              agentGuidance: [
+                "Coordination conflict detected. Nothing was transferred. Ask the user, then retry with force=true if confirmed.",
+              ],
+            }),
+          }],
         }
-      })
-      return { content: [{ type: "text", text: jsonText(mcpEnvelope("host_load", loadInfo)) }] }
+      }
+      const result = outcome.result
+      const guidance = guidanceForTransferResult("download", result)
+      if (result.coordination?.warning) guidance.push(result.coordination.warning)
+      return {
+        content: [{
+          type: "text" as const,
+          text: jsonText(mcpEnvelope("transfer_result", result, guidance)),
+        }],
+      }
     },
   ))
 
@@ -1646,132 +1222,8 @@ async function main() {
     },
   ))
 
-  // --- Scheduler tools ---
-  server.tool(
-    "ssh_schedule",
-    "Submit work and return a taskId once accepted. Use ssh_wait_task to get the result. Do not resubmit accepted work.",
-    {
-      command: z.string().describe("Command to execute"),
-      cwd: z.string().optional().describe("Working directory"),
-      reason: z.string().optional().describe("Why you are running this command"),
-	      intent: z.enum(["inspect", "search", "test", "build", "install", "server", "deploy", "migration", "cleanup", "custom"]).optional().describe("Command intent"),
-	      cost: z.enum(["tiny", "small", "medium", "large", "exclusive"]).optional().describe("Estimated cost"),
-      urgency: z.enum(["low", "normal", "high", "urgent"]).optional().describe("Urgency"),
-      if_busy: z.enum(["run_anyway", "wait", "queue", "fail"]).optional().describe("run_anyway still queues at capacity or on lock conflict."),
-      force: z.boolean().optional().describe("Force risky commands"),
-      timeout: z.number().optional().describe("Timeout in ms"),
-      profile_name: z.string().optional().describe("Profile name"),
-      profile_json: z.string().optional().describe("Profile JSON"),
-      profile_file: z.string().optional().describe("Profile file path"),
-    },
-    wrapTool("ssh_schedule", async (params) => {
-      const decision = await scheduleCommand({
-        command: params.command,
-        cwd: params.cwd,
-        scheduler: "auto",
-        submitOnly: true,
-        reason: params.reason,
-        intent: params.intent as TaskIntent | undefined,
-        cost: params.cost as TaskCost | undefined,
-        urgency: params.urgency as TaskUrgency | undefined,
-        if_busy: params.if_busy,
-        force: params.force,
-        timeout: params.timeout,
-        profile_name: params.profile_name,
-        profile_json: params.profile_json,
-        profile_file: params.profile_file,
-      })
-      return {
-        content: [{ type: "text" as const, text: formatScheduleDecisionForAgent(decision) }],
-      }
-    },
-  ))
-
-  server.tool(
-    "ssh_queue_status",
-    "Check running, queued and recent jobs, locks and virtual cwd before heavy work.",
-    {
-      host_id: z.string().optional().describe("Filter by host ID"),
-      limit: z.number().optional().describe("Max results (default 20)"),
-    },
-    wrapTool("ssh_queue_status", async ({ host_id, limit }) => {
-      await daemonClient.ensureDaemon()
-      const resp = await daemonClient.queueStatus({ agent: { id: MCP_AGENT_ID, clientType: "mcp" }, hostId: host_id, limit })
-      if (!resp.ok) {
-        return { content: [{ type: "text" as const, text: jsonText(mcpErrorEnvelope("queue_status", (resp as any).error)) }] }
-      }
-      return {
-        content: [{
-          type: "text" as const,
-          text: jsonText(mcpEnvelope("queue_status", {
-            ...(resp.data as any),
-            cwdState: buildCwdState({
-              effectiveCwd: (resp.data as any).virtualCwd ?? undefined,
-              virtualCwd: (resp.data as any).virtualCwd ?? undefined,
-              source: (resp.data as any).virtualCwd ? "virtual" : "none",
-            }),
-          }, [
-            "Use running/queued/recent to decide whether to wait, queue, or run independent read-only work. Do not duplicate queued taskIds.",
-          ])),
-        }],
-      }
-    },
-  ))
-
-  server.tool(
-    "ssh_wait_task",
-    "Wait for a scheduled task to complete, or until timeout.",
-    {
-      task_id: z.string().describe("Task ID to wait for"),
-      timeout: z.number().optional().describe("Timeout in ms (default 30000)"),
-    },
-    wrapTool("ssh_wait_task", async ({ task_id, timeout }) => {
-      await daemonClient.ensureDaemon()
-      const resp = await daemonClient.waitTask(task_id, timeout)
-      if (!resp.ok) {
-        return { content: [{ type: "text" as const, text: jsonText(mcpErrorEnvelope("wait_result", (resp as any).error)) }] }
-      }
-      const task = resp.data as any
-      const waitTimedOut = task.status === "queued" || task.status === "running"
-      let output: any | undefined
-      if (!waitTimedOut) {
-        const outputResp = await daemonClient.getTaskOutput(task_id, "tail")
-        if (outputResp.ok) output = outputResp.data
-      }
-      const data = {
-        task,
-        output,
-        waitTimedOut,
-        cwdState: buildCwdState({
-          effectiveCwd: task.effectiveCwd,
-          virtualCwd: task.cwdSource === "virtual" ? task.effectiveCwd : undefined,
-          source: task.cwdSource ?? "none",
-        }),
-      }
-      return {
-        content: [{
-          type: "text" as const,
-          text: jsonText(mcpEnvelope("wait_result", data, guidanceForWaitResult(task, waitTimedOut, output))),
-        }],
-      }
-    },
-  ))
-
-  server.tool(
-    "ssh_dequeue_task",
-    "Remove a queued task from the scheduler before it starts.",
-    {
-      task_id: z.string().describe("Task ID to dequeue"),
-    },
-    wrapTool("ssh_dequeue_task", async ({ task_id }) => {
-      await daemonClient.ensureDaemon()
-      const resp = await daemonClient.dequeueTask(task_id, { id: MCP_AGENT_ID, clientType: "mcp" })
-      if (!resp.ok) {
-        return { content: [{ type: "text" as const, text: jsonText(mcpErrorEnvelope("dequeue_result", (resp as any).error)) }] }
-      }
-      return { content: [{ type: "text" as const, text: jsonText(mcpEnvelope("dequeue_result", resp.data)) }] }
-    },
-  ))
+  registerBackgroundTools(ctx)
+  registerSchedulerTools(ctx)
 
   // Start MCP server via stdio
   const transport = new StdioServerTransport()

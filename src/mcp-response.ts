@@ -92,8 +92,13 @@ function looksLongRunning(taskLike: { command?: string; classification?: { inten
 
 export function guidanceForScheduleDecision(decision: ScheduleDecision): string[] {
   const guidance: string[] = []
+  const coordination = decision.coordination ?? decision.result?.coordination
+  const coordinationConflict = coordination?.state === "needs_confirmation"
 
-  if (decision.status === "unknown" || decision.status === "stale") {
+  if (coordinationConflict) {
+    guidance.push(coordination.summary ?? decision.reason ?? "Coordination conflict requires confirmation.")
+    guidance.push("Nothing was executed. Do not rerun it as an ordinary failed command; ask the user, then retry as a new request with force=true only after confirmation.")
+  } else if (decision.status === "unknown" || decision.status === "stale") {
     guidance.push("Outcome unknown. Do not rerun. Check this taskId with ssh_exec_status and verify remote state.")
   } else if (decision.action === "queued") {
     guidance.push("Queued. Do not immediately resubmit. Use ssh_wait_task with this taskId.")
@@ -120,12 +125,16 @@ export function guidanceForScheduleDecision(decision: ScheduleDecision): string[
   if (decision.cwdState?.source === "virtual") {
     guidance.push("Command used this AI session's default cwd. If unsure, call ssh_get_cwd or pass cwd explicitly.")
   }
+  if (coordination?.coordinationUnavailable && coordination.warning) {
+    guidance.push(coordination.warning)
+  }
 
   return guidance
 }
 
 export function guidanceForTaskStatus(task: ScheduledTask, output?: TaskOutputResult): string[] {
   const guidance: string[] = []
+  const coordinationConflict = task.coordination?.state === "needs_confirmation"
 
   if (task.status === "queued") {
     guidance.push("Task is still queued. Do not resubmit the command; continue unrelated work or wait for this taskId.")
@@ -133,6 +142,9 @@ export function guidanceForTaskStatus(task: ScheduledTask, output?: TaskOutputRe
     guidance.push("Task is still running. Do not resubmit the command; call ssh_exec_status or ssh_wait_task later.")
   } else if (task.status === "completed") {
     guidance.push("Task completed.")
+  } else if (coordinationConflict) {
+    guidance.push(task.coordination?.summary ?? "Coordination conflict requires confirmation before execution.")
+    guidance.push("The command was not executed. Do not rerun it as an ordinary failed command; confirm with the user and submit a new request with force=true if intended.")
   } else if (task.status === "failed" || task.status === "timeout") {
     guidance.push("Task finished unsuccessfully. Inspect output.stderr/output.stdout and full output files before deciding whether to rerun.")
   } else if (task.status === "cancelled" || task.status === "stale") {
@@ -141,12 +153,23 @@ export function guidanceForTaskStatus(task: ScheduledTask, output?: TaskOutputRe
 
   if (task.outputIncomplete || output?.outputIncomplete) {
     guidance.push("Some output could not be saved. The output files may be incomplete.")
-  } else if (output?.truncated) {
+  }
+  if (output?.outputMissing) {
+    guidance.push("An output file is missing or shorter than the recorded stored bytes. Treat the output as lost rather than empty.")
+  }
+  if (output?.stdoutFileTruncated || output?.stderrFileTruncated) {
+    guidance.push("Output file storage reached the configured size limit; the logical byte count is preserved but full bytes are not available on disk.")
+  } else if (output?.truncated && !task.outputIncomplete) {
     guidance.push("Output is truncated inline. Read stdoutPath/stderrPath.")
   }
 
   if (task.cwdSource === "virtual") {
     guidance.push("This task is using this AI session's default cwd. If unsure, call ssh_get_cwd or pass cwd explicitly.")
+  }
+  if (!coordinationConflict && task.coordination?.coordinationUnavailable && task.coordination.warning) {
+    guidance.push(task.coordination.warning)
+  } else if (!coordinationConflict && task.coordination?.warning) {
+    guidance.push(task.coordination.warning)
   }
 
   return guidance
@@ -229,14 +252,18 @@ export function scheduleDecisionEnvelope(decision: ScheduleDecision): ScheduleDe
  * complete task state and output. Never filter arbitrary user JSON by key. */
 export function statusSummary(task: ScheduledTask) {
   const { id, status, exitCode, signal, startedAt, finishedAt, queuePosition,
-    decisionReason, persistenceError, outputIncomplete, stdoutBytes, stderrBytes, effectiveCwd, cwdSource, pid } = task
+    decisionReason, persistenceError, outputIncomplete, outputMissing, stdoutBytes, stderrBytes,
+    stdoutStoredBytes, stderrStoredBytes, stdoutFileTruncated, stderrFileTruncated,
+    effectiveCwd, cwdSource, pid, hostId, hostname, coordination } = task
   return { id, status, exitCode, signal, startedAt, finishedAt, queuePosition,
-    decisionReason, persistenceError, outputIncomplete, stdoutBytes, stderrBytes, effectiveCwd, cwdSource, pid }
+    decisionReason, persistenceError, outputIncomplete, outputMissing, stdoutBytes, stderrBytes,
+    stdoutStoredBytes, stderrStoredBytes, stdoutFileTruncated, stderrFileTruncated,
+    effectiveCwd, cwdSource, pid, hostId, hostname, coordination }
 }
 
 function briefTask(task: ScheduledTaskSummary) {
-  const { id, hostId, agentId, status, startedAt, classification } = task
-  return { id, hostId, agentId, status, startedAt, intent: classification?.intent, cost: classification?.cost }
+  const { id, hostId, hostname, agentId, status, startedAt, classification } = task
+  return { id, hostId, ...(hostname ? { hostname } : {}), agentId, status, startedAt, intent: classification?.intent, cost: classification?.cost }
 }
 
 function briefQueue(queue: QueueStatus & { events?: unknown[] }) {

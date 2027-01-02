@@ -206,7 +206,7 @@ export function execRemote(
                 signal: "TERM",
                 ...(stderrTruncated ? { stderrTruncated: true } : {}),
               }))
-              killRemoteProcess(client, pid)
+              killRemoteProcess(client, pid, sessionKey)
               try { stream.close() } catch { /* best-effort */ }
               return
             }
