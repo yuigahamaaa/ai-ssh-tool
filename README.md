@@ -19,7 +19,10 @@
 
 ## English
 
-The optional coordinator uses the built-in `node:sqlite` when available. On Node 20, install optional dependencies with `npm ci --include=optional` to use its `better-sqlite3` driver. The SSH client does not need SQLite.
+The SSH client does not need SQLite. For an account-level Linux installation,
+see [Deploy and verify remote coordination](#remote-coordinator). That installer
+requires built-in `node:sqlite`. A manual Node 20 installation can instead use
+`better-sqlite3` via `npm ci --include=optional`.
 
 ### Why
 
@@ -71,9 +74,9 @@ AI coding agents (Claude, Cursor, Copilot, etc.) need to work on remote servers 
 ```json
 {
   "target": {
-    "host": "192.168.1.100",
+    "host": "server.example.com",
     "username": "root",
-    "privateKey": "-----BEGIN OPENSSH PRIVATE KEY-----\n...your private key content...\n-----END OPENSSH PRIVATE KEY-----"
+    "privateKey": "~/.ssh/id_ed25519"
   }
 }
 ```
@@ -83,7 +86,7 @@ AI coding agents (Claude, Cursor, Copilot, etc.) need to work on remote servers 
 ```json
 {
   "target": {
-    "host": "192.168.1.100",
+    "host": "server.example.com",
     "username": "root",
     "password": "your-password"
   }
@@ -121,14 +124,14 @@ profile or per hop with `knownHostsPath`.
   "chain": [
     {
       "name": "pooled-bastion",
-      "host": "bastion.corp.com",
+      "host": "bastion.example.com",
       "port": 22,
       "strictHostKeyChecking": "no",
       "auth": { "username": "ops", "privateKey": "..." }
     },
     {
       "name": "target",
-      "host": "10.3.3.3",
+      "host": "target.example.com",
       "port": 22,
       "auth": { "username": "root", "privateKey": "..." }
     }
@@ -158,7 +161,7 @@ npm install
 npm run build
 
 # Create config
-echo '{"target":{"host":"192.168.1.100","username":"root","password":"your-password"}}' > my-server.json
+echo '{"target":{"host":"server.example.com","username":"root","privateKey":"~/.ssh/id_ed25519"}}' > my-server.json
 
 # Execute command
 node dist/cli/ssh-exec.js --config my-server.json --command "uname -a"
@@ -269,6 +272,91 @@ const result = await remoteExec(client, command, { timeout: 30000 });
 
 ---
 
+<a id="remote-coordinator"></a>
+
+### Optional remote coordinator and two-client check
+
+The local scheduler shares a queue on one computer. When two computers work in
+the same Linux account, the coordinator lets them detect overlapping workspaces
+before a write, build, service command or file transfer. Use the actual absolute
+remote directory as `cwd`. Plain SSH and clients that have not opted in remain
+outside this check.
+
+Use a **source checkout** on both clients. Run `npm ci` and `npm run build` in
+each checkout. The examples use Python 3.10+ on client A, an SSH alias
+`shared-host` for the Linux account, `client-b` for the second computer and an
+SSH Tool profile named `shared` on each client. Replace these example values.
+Confirm non-interactive SSH access and host keys in advance.
+
+**1. Install from client A.** The [installer](scripts/coordinator/deploy.py)
+previews the local build without connecting. Use a non-root Linux account
+with Bash, `/proc`, standard Unix tools and one of `sha256sum`, `shasum` or
+`openssl`. Choose a writable directory under the account's home already on
+its non-interactive `PATH`. The installer does not edit shell startup files.
+Use Node with built-in `node:sqlite` on the target, or pass `--node-binary`
+with the absolute path on A to a verified Linux x64 or arm64 Node executable
+for the target. Keep the same options for preview and installation.
+
+```bash
+python3 scripts/coordinator/deploy.py --host shared-host --bin-dir .local/bin --cron
+python3 scripts/coordinator/deploy.py --host shared-host --bin-dir .local/bin --cron --apply
+ssh shared-host '~/.ssh-tool-coordinator/current/control status'
+```
+
+The service uses private Unix sockets and SQLite under
+`~/.ssh-tool-coordinator`. It opens no TCP port and runs no process observer.
+The optional `--cron` watchdog requires user crontab access and checks once
+a minute. Omitting the flag leaves the existing crontab unchanged. Repeating
+the same installation checks the release and re-enables it if disabled.
+The installer refuses to replace a different release or an unrelated helper.
+If the SSH connection drops during installation, check `control status` and
+the account's crontab before retrying.
+
+**2. Enable both clients.** Set `SSH_TOOL_ENABLE_COORDINATOR=1` in each
+daemon and MCP launcher environment. Restart an existing daemon only after
+checking for running jobs, transfers and forwards. Reload the MCP client too.
+
+```bash
+export SSH_TOOL_ENABLE_COORDINATOR=1
+node dist/cli/ssh-exec.js daemon start
+```
+
+**3. Verify from client A.** The [check](scripts/coordinator/verify.py)
+uses the existing profile on each computer. Use two distinct hostnames and
+daemon instances. Both must reach the same account from distinct SSH source
+addresses. Set the absolute checkout path on B. Use `--peer-node` for an
+absolute Node path on B and `--peer-profile` if B uses a different profile
+name. Omit `--run` to preview.
+
+```bash
+python3 scripts/coordinator/verify.py --host shared-host --peer client-b \
+  --profile shared --peer-repo /path/to/ai-ssh-tool --run
+```
+
+The live check creates a private directory under `/tmp` on the shared host.
+It checks that conflicting writes and uploads are blocked in both directions,
+then checks parallel reads, independent directories,
+heartbeat renewal and one successful write per client after release. Allow at
+least one heartbeat interval (30 seconds). Only a final `overall` result of
+`PASS` confirms successful cleanup and zero remaining test leases.
+The verifier prints role and check results only. A conflict returns
+`needs_confirmation` before execution. Wait for release or ask the user before
+retrying with `force`. If coordination is unavailable, the operation may
+still run. Check the original task on the submitting client before retrying.
+If cleanup fails, check both clients for pending tasks before removing any
+test files. Start only one deployment at a time.
+
+**Planned shutdown.** Let active leases finish first. With this installer,
+the following command disables automatic restarts and stops the verified
+process while keeping the database. Using `stop` alone allows the watchdog
+to restart the service.
+
+```bash
+ssh shared-host '~/.ssh-tool-coordinator/current/control disable'
+```
+
+---
+
 ### Usage Modes
 
 #### 1. CLI — Scheduler-Aware Execution
@@ -282,13 +370,13 @@ An active command, transfer or forward keeps its connection in use. The idle int
 node dist/cli/ssh-exec.js --config server.json --command "df -h"
 
 # Inline JSON config
-node dist/cli/ssh-exec.js --config-json '{"target":{"host":"10.0.0.1","username":"root"}}' --command "uptime"
+node dist/cli/ssh-exec.js --config-json '{"target":{"host":"server.example.com","username":"root"}}' --command "uptime"
 
 # Use saved profile name
 node dist/cli/ssh-exec.js --profile-name my-server --command "uptime"
 
 # Use inline profile JSON
-node dist/cli/ssh-exec.js --profile-json '{"name":"my-server","chain":[{"name":"target","host":"10.0.0.1","port":22,"auth":{"username":"root","password":"pass"}}]}' --command "uptime"
+node dist/cli/ssh-exec.js --profile-json '{"name":"my-server","chain":[{"name":"target","host":"server.example.com","port":22,"auth":{"username":"root","privateKey": "~/.ssh/id_ed25519"}}]}' --command "uptime"
 
 # Interactive shell
 node dist/cli/ssh-exec.js --config server.json --shell
@@ -480,7 +568,7 @@ Transfers stage content next to the destination and verify it before publishing.
 
 ```json
 {
-  "target": { "host": "10.0.0.1", "port": 22, "username": "root", "password": "xxx" }
+  "target": { "host": "server.example.com", "port": 22, "username": "root", "privateKey": "~/.ssh/id_ed25519" }
 }
 ```
 
@@ -489,10 +577,10 @@ Transfers stage content next to the destination and verify it before publishing.
 ```json
 {
   "gateways": [
-    { "host": "bastion.corp.com", "username": "ops", "password": "xxx" },
-    { "host": "internal-gw.local", "username": "admin", "password": "yyy" }
+    { "host": "bastion.example.com", "username": "ops", "privateKey": "~/.ssh/id_ed25519" },
+    { "host": "gateway.example.com", "username": "admin", "privateKey": "~/.ssh/id_ed25519" }
   ],
-  "target": { "host": "10.3.3.3", "username": "root", "password": "zzz" }
+  "target": { "host": "target.example.com", "username": "root", "privateKey": "~/.ssh/id_ed25519" }
 }
 ```
 
@@ -502,7 +590,7 @@ Transfers stage content next to the destination and verify it before publishing.
 | `target.username` | Yes | — | SSH username |
 | `target.password` | No | — | Password (or use privateKey) |
 | `target.port` | No | 22 | SSH port |
-| `target.privateKey` | No | — | Private key content |
+| `target.privateKey` | No | — | Local private key file path or key content |
 | `gateways` | No | [] | Jump host chain |
 | `strictHostKeyChecking` | No | `accept-new` | Host-key policy (`accept-new`, `yes`, or `no`) |
 | `knownHostsPath` | No | `~/.ssh/known_hosts` | Known-hosts file path; profile/hop override |
@@ -557,7 +645,7 @@ npm run test:performance
 ```bash
 node dist/cli/ssh-exec.js --debug --config server.json --command "ls"
 # Example under SSH_TOOL_LOG_DIR (defaults to logs/)
-# debug-192.168.1.100-1234-1-20260531-021557.log
+# debug-server.example.com-1234-1-20260531-021557.log
 ```
 
 | Log Keyword | Issue | Fix |
@@ -626,7 +714,7 @@ MIT
 
 ## 中文
 
-可选协调器优先使用内置 `node:sqlite`。Node 20 使用协调器时请用 `npm ci --include=optional` 安装 `better-sqlite3`。普通 SSH 客户端无需 SQLite。
+普通 SSH 客户端无需 SQLite。[远端协调服务部署和双机验证](#remote-coordinator-zh) 中的账号级安装脚本依赖内置 `node:sqlite`。手动部署到 Node 20 时，可用 `npm ci --include=optional` 安装 `better-sqlite3`。
 
 ### 为什么需要这个工具
 
@@ -678,9 +766,9 @@ AI 编程助手（Claude、Cursor、Copilot 等）需要通过 SSH 操作远程�
 ```json
 {
   "target": {
-    "host": "192.168.1.100",
+    "host": "server.example.com",
     "username": "root",
-    "privateKey": "-----BEGIN OPENSSH PRIVATE KEY-----\n...你的私钥内容...\n-----END OPENSSH PRIVATE KEY-----"
+    "privateKey": "~/.ssh/id_ed25519"
   }
 }
 ```
@@ -690,7 +778,7 @@ AI 编程助手（Claude、Cursor、Copilot 等）需要通过 SSH 操作远程�
 ```json
 {
   "target": {
-    "host": "192.168.1.100",
+    "host": "server.example.com",
     "username": "root",
     "password": "你的密码"
   }
@@ -727,14 +815,14 @@ SHA256 指纹以及应检查的具体行。默认路径是 `~/.ssh/known_hosts`�
   "chain": [
     {
       "name": "pooled-bastion",
-      "host": "bastion.corp.com",
+      "host": "bastion.example.com",
       "port": 22,
       "strictHostKeyChecking": "no",
       "auth": { "username": "ops", "privateKey": "..." }
     },
     {
       "name": "target",
-      "host": "10.3.3.3",
+      "host": "target.example.com",
       "port": 22,
       "auth": { "username": "root", "privateKey": "..." }
     }
@@ -865,10 +953,56 @@ npm install
 npm run build
 
 # 创建配置
-echo '{"target":{"host":"192.168.1.100","username":"root","password":"你的密码"}}' > my-server.json
+echo '{"target":{"host":"server.example.com","username":"root","privateKey":"~/.ssh/id_ed25519"}}' > my-server.json
 
 # 执行命令
 node dist/cli/ssh-exec.js --config my-server.json --command "uname -a"
+```
+
+---
+
+<a id="remote-coordinator-zh"></a>
+
+### 远端协调服务与双机验证（可选）
+
+同一台电脑上的客户端共享本地调度队列。两台电脑使用同一个 Linux 账号时，可开启远端协调，在写入、构建、服务操作和传输前检查工作目录是否重叠。请将 `cwd` 设为实际操作的远端绝对目录。普通 SSH 和未接入的客户端不会自动登记。
+
+两台客户端都要从源码仓库执行 `npm ci` 和 `npm run build`。以下示例在客户端 A 使用 Python 3.10+。`shared-host` 是共享 Linux 主机的 SSH 别名，`client-b` 是第二台电脑的 SSH 别名，`shared` 是两台电脑各自保存的 SSH Tool 配置名。请替换示例值，事先核对主机密钥并确认非交互式 SSH 连接可用。
+
+**1. 在 A 上部署。** [部署脚本](scripts/coordinator/deploy.py) 默认只预览本地构建，不发起连接。请使用非 root 的 Linux 账号，远端需要 Bash、`/proc`、常用 Unix 工具，以及 `sha256sum`、`shasum`、`openssl` 中的任意一种。`--bin-dir` 相对于远端家目录，须可写且已在非交互式 `PATH` 中。脚本不会修改 shell 启动文件。
+
+远端 Node 需要内置 `node:sqlite`。也可以用 `--node-binary` 指定 A 上已校验、与目标 Linux 架构匹配的 Node 可执行文件绝对路径（x64 或 arm64）。预览和实际安装使用相同选项。
+
+```bash
+python3 scripts/coordinator/deploy.py --host shared-host --bin-dir .local/bin --cron
+python3 scripts/coordinator/deploy.py --host shared-host --bin-dir .local/bin --cron --apply
+ssh shared-host '~/.ssh-tool-coordinator/current/control status'
+```
+
+服务在 `~/.ssh-tool-coordinator` 内使用私有 Unix socket 和 SQLite，不开放 TCP 端口，不启动全机进程观察器。`--cron` 需要用户级 crontab 权限，每分钟检查一次。省略该参数会保留现有定时任务。重复执行相同的安装命令会校验版本并重新启用已停用的服务。脚本拒绝覆盖不同版本或其他来源的同名 helper。安装途中断线时，请先核对 `control status` 和用户 crontab，再决定是否重试。
+
+**2. 在两台电脑上启用。** 为 daemon 和 MCP 启动环境都设置 `SSH_TOOL_ENABLE_COORDINATOR=1`。如果 daemon 已在运行，请先检查任务、传输和端口转发，空闲时停止旧实例，再按下例启动。MCP 客户端也要重新加载。
+
+```bash
+export SSH_TOOL_ENABLE_COORDINATOR=1
+node dist/cli/ssh-exec.js daemon start
+```
+
+**3. 从 A 发起双机验证。** [验证脚本](scripts/coordinator/verify.py) 使用各机现有配置。两台电脑的主机名和 daemon 实例须不同，且须从不同的 SSH 来源地址访问同一账号。填入 B 上的仓库绝对路径，必要时用 `--peer-node` 和 `--peer-profile` 指定 B 的 Node 路径和配置名。省略 `--run` 只预览。
+
+```bash
+python3 scripts/coordinator/verify.py --host shared-host --peer client-b \
+  --profile shared --peer-repo /path/to/ai-ssh-tool --run
+```
+
+脚本在共享主机的 `/tmp` 下创建私有临时目录，检查双向写入和上传拦截、并行读取、不同目录同时工作、心跳续租，以及释放后双方分别写入一次。至少预留一个心跳周期（30 秒）。输出仅列出角色、检查项和结果。最后一条 `overall` 为 `PASS`，才表示本次测试租约已归零、临时目录已清理，所有检查均通过。
+
+遇到 `needs_confirmation` 时操作尚未执行，等待租约释放，或征得用户确认后再用 `force`。协调不可用时操作仍可能执行，重试前请在原提交端核对任务。如果清理失败，先核对两端在途任务，再处理遗留测试文件。同一账号的部署请逐次执行。
+
+**计划停用。** 先等活跃租约结束。对本脚本安装的服务，以下命令会禁用自动重启，确认进程归属后停止服务，并保留数据库。只执行 `stop` 时，保活任务仍可重启服务。
+
+```bash
+ssh shared-host '~/.ssh-tool-coordinator/current/control disable'
 ```
 
 ---
@@ -886,13 +1020,13 @@ node dist/cli/ssh-exec.js --config my-server.json --command "uname -a"
 node dist/cli/ssh-exec.js --config server.json --command "df -h"
 
 # 直接传 JSON（不需要配置文件）
-node dist/cli/ssh-exec.js --config-json '{"target":{"host":"10.0.0.1","username":"root"}}' --command "uptime"
+node dist/cli/ssh-exec.js --config-json '{"target":{"host":"server.example.com","username":"root"}}' --command "uptime"
 
 # 使用保存的配置
 node dist/cli/ssh-exec.js --profile-name my-server --command "uptime"
 
 # 使用直接传 profile JSON
-node dist/cli/ssh-exec.js --profile-json '{"name":"my-server","chain":[{"name":"target","host":"10.0.0.1","port":22,"auth":{"username":"root","password":"pass"}}]}' --command "uptime"
+node dist/cli/ssh-exec.js --profile-json '{"name":"my-server","chain":[{"name":"target","host":"server.example.com","port":22,"auth":{"username":"root","privateKey": "~/.ssh/id_ed25519"}}]}' --command "uptime"
 
 # 交互式 shell
 node dist/cli/ssh-exec.js --config server.json --shell
@@ -1063,7 +1197,7 @@ node dist/cli/ssh-exec.js daemon bg-exec --config server.json \
 
 ```json
 {
-  "target": { "host": "10.0.0.1", "port": 22, "username": "root", "password": "xxx" }
+  "target": { "host": "server.example.com", "port": 22, "username": "root", "privateKey": "~/.ssh/id_ed25519" }
 }
 ```
 
@@ -1072,10 +1206,10 @@ node dist/cli/ssh-exec.js daemon bg-exec --config server.json \
 ```json
 {
   "gateways": [
-    { "host": "bastion.corp.com", "username": "ops", "password": "xxx" },
-    { "host": "internal-gw.local", "username": "admin", "password": "yyy" }
+    { "host": "bastion.example.com", "username": "ops", "privateKey": "~/.ssh/id_ed25519" },
+    { "host": "gateway.example.com", "username": "admin", "privateKey": "~/.ssh/id_ed25519" }
   ],
-  "target": { "host": "10.3.3.3", "username": "root", "password": "zzz" }
+  "target": { "host": "target.example.com", "username": "root", "privateKey": "~/.ssh/id_ed25519" }
 }
 ```
 
@@ -1085,7 +1219,7 @@ node dist/cli/ssh-exec.js daemon bg-exec --config server.json \
 | `target.username` | 是 | — | 登录用户名 |
 | `target.password` | 否 | — | 密码（和 privateKey 二选一） |
 | `target.port` | 否 | 22 | SSH 端口 |
-| `target.privateKey` | 否 | — | 私钥内容 |
+| `target.privateKey` | 否 | — | 本地私钥文件路径或私钥内容 |
 | `gateways` | 否 | [] | 跳板机列表 |
 | `timeout` | 否 | 30000 | 连接超时（毫秒） |
 
@@ -1138,7 +1272,7 @@ npm run test:performance
 ```bash
 node dist/cli/ssh-exec.js --debug --config server.json --command "ls"
 # 日志目录由 SSH_TOOL_LOG_DIR 指定，默认 logs/
-# 示例 debug-192.168.1.100-1234-1-20260531-021557.log
+# 示例 debug-server.example.com-1234-1-20260531-021557.log
 ```
 
 | 日志关键字 | 问题 | 处理 |

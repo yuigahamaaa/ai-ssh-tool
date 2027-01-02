@@ -40,6 +40,8 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
+      - name: Test coordinator scripts offline
+        run: python3 -B -m unittest discover -s scripts/coordinator -p 'test_*.py' -v
       - name: Run every top-level test including SSH, concurrency and recovery
         run: npm run test:all
 
